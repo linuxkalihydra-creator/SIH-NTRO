@@ -35,6 +35,8 @@ address() { curl -fsS http://127.0.0.1:20241/quicktunnel | field hostname | grep
 links() {
   wait_for 60 address
   local host; host=$(address)
+  # a new name takes a minute or two until it is known everywhere; a link that does not work yet is no use
+  wait_for 240 curl -fsS -m 10 "https://$host/api/health" || return
   say "For everybody (view only):  https://$host/"
   say "For you (may change things; keep it to yourself):  https://$host/unlock?key=$(key)"
 }
@@ -82,5 +84,10 @@ if [ "$(curl -fsS "$API/datasets")" = "[]" ]; then
   finished() { [ "$(curl -fsS "$API/monitor/$replay" | field state)" = finished ] && [ "$(curl -fsS "$API/datasets/$replay" | field status)" = ready ]; }
   wait_for 600 finished
   owner -X POST "$API/analyze" -d "{\"dataset_id\": \"$id\", \"seed_wallets\": $seeds}" >/dev/null
+  sudo systemctl restart "${UNITS[0]}"   # gives back the memory that the analyses took
+  wait_for 60 curl -fsS "$API/health"
 fi
+for id in $(curl -fsS "$API/datasets" | python3 -c 'import json, sys; print(*(item["dataset_id"] for item in json.load(sys.stdin)))'); do
+  curl -fsS -o /dev/null "$API/overview?dataset_id=$id" || true   # read from disk now, so that the first visitor does not wait
+done
 links
