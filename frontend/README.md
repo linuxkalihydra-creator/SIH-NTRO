@@ -88,7 +88,8 @@ src/
   assets/world.json          land outlines of the map, built by scripts/build_world_map.py
   App.jsx                    state: dataset, selection + history, background analysis, sections
   components/
-    TopBar.jsx, SeedsDrawer.jsx, AnalysisProgress.jsx
+    TopBar.jsx, SeedsDrawer.jsx, AnalysisProgress.jsx, Footer.jsx
+    UploadDrawer.jsx         drop or choose a file; on a public address it asks for the owner key first
     Start.jsx                before the first analysis
     Findings.jsx             the headline, the figures, leads by risk level
     monitor/                 MonitorDrawer (start and stop), LivePanel (arrivals and alerts)
@@ -106,6 +107,9 @@ src/
 - Plain CSS with tokens in `src/index.css`; every colour is a token, so light and dark stay in step.
   Risk colours always come with the level in words. The four signal colours and the two chart colours were
   checked for colour-vision deficiencies and contrast in both themes.
+- The page wears the colours of the Indian flag, each with one job: green for what can be pressed or is switched
+  on, saffron for the item that is open, navy blue for links and headings. The bright saffron is never a text
+  colour, because it is too light to read. The flag itself and the wheel are not used.
 - Every chart has its figures next to it or a table view; a tooltip adds detail and never holds the only copy.
 - Tables are sortable, rows and ids are reachable by keyboard, dialogs and menus close on Escape, and the
   timeline can be read with the arrow keys.

@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  DATASET_ACCEPT,
   addExample,
   apiErrorMessage,
   deleteDataset,
@@ -19,6 +18,7 @@ import {
   startAnalysis,
   startMonitor,
   stopMonitor,
+  unlock,
   updateSeeds,
   uploadDataset,
 } from './api/client.js';
@@ -29,6 +29,7 @@ import { DEFAULT_SECTIONS, SECTIONS, readHash, writeHash } from './lib/hash.js';
 import TopBar from './components/TopBar.jsx';
 import SeedsDrawer from './components/SeedsDrawer.jsx';
 import Start from './components/Start.jsx';
+import UploadDrawer from './components/UploadDrawer.jsx';
 import Findings from './components/Findings.jsx';
 import Footer from './components/Footer.jsx';
 import Icon from './components/Icon.jsx';
@@ -163,21 +164,33 @@ export default function App() {
 
   // ── Health (polled) ───────────────────────────────────────────────────
   const [health, setHealth] = useState({ status: 'loading' });
-  useEffect(() => {
-    let alive = true;
-    const check = () => getHealth()
-      .then((data) => alive && setHealth({ status: 'success', data }))
-      .catch((error) => alive && setHealth({ status: 'error', error }));
-    check();
-    const timer = setInterval(check, 30000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
+  const healthCall = useRef(0);
+  const checkHealth = useCallback(async () => {
+    const call = ++healthCall.current;
+    const next = await getHealth().then((data) => ({ status: 'success', data }), (error) => ({ status: 'error', error }));
+    // A slow answer from before the unlocking must not lock the page again, and a missed one does not change what is known.
+    if (call === healthCall.current) setHealth((known) => ({ data: known.data, ...next }));
+    return next;
   }, []);
+  useEffect(() => {
+    checkHealth();
+    const timer = setInterval(checkHealth, 30000);
+    return () => clearInterval(timer);
+  }, [checkHealth]);
 
-  // On a public address everybody may look, and only the owner may change anything.
+  // On a public address everybody may look, and only a browser that has shown the owner key may change anything.
   const readOnly = Boolean(health.data?.read_only);
+  /** Resolves to what went wrong, or ''. */
+  const unlockService = async (key) => {
+    try {
+      await unlock(key);
+    } catch (error) {
+      return apiErrorMessage(error, 'Unlocking');
+    }
+    const { data, error } = await checkHealth();
+    if (error) return apiErrorMessage(error, 'Unlocking');
+    return data.read_only ? 'The key is right, but this browser did not remember it. Allow cookies for this page and try again.' : '';
+  };
 
   // ── Overview + leads (refetched whenever `refresh` changes) ─────────
   const [refresh, setRefresh] = useState(0);
@@ -521,13 +534,15 @@ export default function App() {
     return applySeeds(next);
   };
 
-  const fileRef = useRef(null);
+  const [uploadOpen, setUploadOpen] = useState(false);
   const upload = async (file) => {
-    if (!file || busy) return;
-    setBusy({ kind: 'upload', label: `Uploading ${file.name}…` });
+    if (busy) return;
+    const report = (share) => setBusy({ kind: 'upload', label: share < 1 ? `Uploading ${file.name}: ${Math.floor(share * 100)}%` : `Storing ${file.name}…` });
+    setUploadOpen(false);
     setBanner(null);
+    report(0);
     try {
-      const meta = await uploadDataset(file);
+      const meta = await uploadDataset(file, report);
       await refreshDatasets();
       if (meta?.dataset_id) chooseDataset(meta.dataset_id);
       const size = fmtBytes(meta?.size_bytes);
@@ -649,7 +664,7 @@ export default function App() {
       </StatusBox>
     );
   } else if (!datasets.length) {
-    content = <Start onExample={openExample} onUpload={() => fileRef.current?.click()} onMonitor={openMonitor} busy={Boolean(busy) || readOnly} />;
+    content = <Start onExample={openExample} onUpload={() => setUploadOpen(true)} onMonitor={openMonitor} busy={Boolean(busy)} readOnly={readOnly} isPublic={Boolean(health.data?.public)} />;
   } else if (readingHistory) {
     content = livePanel;
   } else if (overview.status === 'loading') {
@@ -754,7 +769,7 @@ export default function App() {
         datasets={datasets || []}
         datasetId={datasetId}
         onDatasetChange={chooseDataset}
-        onUploadClick={() => fileRef.current?.click()}
+        onUploadClick={() => setUploadOpen(true)}
         onAnalyze={() => runAnalyze()}
         onOpenSeeds={() => setSeedsOpen(true)}
         onOpenMonitor={openMonitor}
@@ -769,19 +784,6 @@ export default function App() {
         health={health}
         readOnly={readOnly}
         analysed={analysed}
-      />
-      <input
-        ref={fileRef}
-        type="file"
-        accept={DATASET_ACCEPT}
-        className="sr-only"
-        tabIndex={-1}
-        aria-hidden="true"
-        onChange={(event) => {
-          const file = event.target.files?.[0];
-          event.target.value = '';
-          if (file) upload(file);
-        }}
       />
       {banner && (
         <div className={`banner banner-${banner.kind}`} role={banner.kind === 'error' ? 'alert' : 'status'}>
@@ -798,6 +800,7 @@ export default function App() {
       )}
       <main className="main">{content}</main>
       <Footer overview={analysed ? overview.data : null} health={health} />
+      {uploadOpen && <UploadDrawer service={health.data || {}} onUnlock={unlockService} onUpload={upload} onClose={() => setUploadOpen(false)} />}
       {monitorOpen && (
         <MonitorDrawer
           key={datasetId || 'none'}

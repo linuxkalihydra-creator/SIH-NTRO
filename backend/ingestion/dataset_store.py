@@ -19,6 +19,11 @@ SEEDS_NAME = "seeds.json"
 MAX_UPLOAD_MB = 4096  # default of $MAX_UPLOAD_MB
 
 
+def max_upload_mb() -> int:
+    """The largest upload this service accepts, in MB."""
+    return int(os.getenv("MAX_UPLOAD_MB", str(MAX_UPLOAD_MB)))
+
+
 class DatasetStore:
     """Persist dataset metadata and analysis snapshots without a database."""
 
@@ -109,12 +114,12 @@ class DatasetStore:
             if isinstance(content, (bytes, bytearray)):
                 destination.write_bytes(content)
             else:
-                allowed = int(os.getenv("MAX_UPLOAD_MB", str(MAX_UPLOAD_MB))) << 20
+                allowed = max_upload_mb() << 20
                 with destination.open("wb") as handle:  # streamed in chunks: large captures never sit in memory
                     while chunk := content.read(1 << 20):
                         allowed -= len(chunk)
                         if allowed < 0:
-                            raise ValueError("The file is larger than this service accepts ($MAX_UPLOAD_MB).")
+                            raise ValueError(f"The file is larger than the {max_upload_mb()} MB this service accepts.")
                         handle.write(chunk)
             size = destination.stat().st_size
             if not size:

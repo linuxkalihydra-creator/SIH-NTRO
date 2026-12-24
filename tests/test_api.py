@@ -76,9 +76,9 @@ def test_on_a_public_address_only_the_owner_changes_anything(client, analysed, s
 
     dataset_id, _ = analysed
     assert client.get("/unlock", params={"key": ""}).status_code == 403                                    # no key is set: nothing to unlock
-    assert client.get("/health").json()["read_only"] is False
+    assert client.get("/health").json()["read_only"] is False and client.get("/health").json()["public"] is False
     monkeypatch.setattr(main, "ADMIN_KEY", "the-key-of-the-owner")
-    assert client.get("/api/health").json()["read_only"] is True
+    assert client.get("/api/health").json()["read_only"] is True and client.get("/health").json()["public"] is True
     assert client.get("/api/overview", params={"dataset_id": dataset_id}).status_code == 200
     routes = {(method, prefix + route.path) for prefix in ("", "/api") for route in main.router.routes for method in route.methods - {"GET", "HEAD", "OPTIONS"}}
     assert {("POST", "/api/datasets/upload"), ("DELETE", "/datasets/{dataset_id}"), ("PUT", "/api/datasets/{dataset_id}/seeds"), ("POST", "/monitor")} <= routes
@@ -95,7 +95,7 @@ def test_on_a_public_address_only_the_owner_changes_anything(client, analysed, s
     answer = client.get("/unlock", params={"key": "the-key-of-the-owner"}, follow_redirects=False)
     assert answer.status_code == 303 and answer.headers["location"] == "/"
     assert {"httponly", "samesite=strict"} <= {part.strip().lower() for part in answer.headers["set-cookie"].split(";")}
-    assert client.get("/health").json()["read_only"] is False
+    assert client.get("/health").json()["read_only"] is False and client.get("/health").json()["public"] is True  # others still see what is added
     assert client.request("DELETE", f"/datasets/{_upload(client, small_paths)}").json()["deleted"] is True
 
 
@@ -320,7 +320,9 @@ def test_the_api_reference_loads_nothing_from_the_internet(client):
 
 
 def test_uploads_have_a_size_limit(client, small_paths, monkeypatch):
+    assert client.get("/health").json()["max_upload_mb"] == 4096
     monkeypatch.setenv("MAX_UPLOAD_MB", "0")
+    assert client.get("/health").json()["max_upload_mb"] == 0
     with small_paths["csv"].open("rb") as handle:
         response = client.post("/datasets/upload", files={"file": ("transactions.csv", handle, "text/csv")})
     assert response.status_code == 400 and "larger than" in response.text

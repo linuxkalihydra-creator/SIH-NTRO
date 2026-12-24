@@ -30,7 +30,7 @@ from starlette.staticfiles import StaticFiles
 
 from backend import __version__
 from backend.graph.neo4j_client import Neo4jClient, Neo4jUnavailableError
-from backend.ingestion.dataset_store import DatasetStore
+from backend.ingestion.dataset_store import DatasetStore, max_upload_mb
 from backend.ingestion.service import load_dataset
 from backend.monitoring.monitor import Monitor, load_alerts, load_state, newest_first
 from backend.monitoring.sources import FolderSource, ReplaySource
@@ -242,7 +242,7 @@ def _not_found(kind: str, identifier: str) -> HTTPException:
 # ── datasets ────────────────────────────────────────────────────────────────
 @router.get("/health")
 def health(request: Request) -> dict[str, Any]:
-    service = {"status": "ok", "version": __version__, "read_only": not _may_change(request)}
+    service = {"status": "ok", "version": __version__, "public": bool(ADMIN_KEY), "read_only": not _may_change(request), "max_upload_mb": max_upload_mb()}
     client = Neo4jClient()
     try:
         client.connect()

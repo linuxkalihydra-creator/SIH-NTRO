@@ -20,13 +20,14 @@ The platform is one FastAPI process. Start it with `./run.sh` (or
   authentication before exposing it on a network.
 - With `ADMIN_KEY` set, the service is view-only: everything except `GET` answers
   `403`. A browser that has opened `/unlock?key=...` once gets a cookie and may
-  change things again. This is made for a public demo, see [`deployment.md`](deployment.md).
+  change things again; the dashboard asks for the key under *Upload dataset*.
+  This is made for a public demo, see [`deployment.md`](deployment.md).
 
 ## Datasets
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/health` | Service status, version, whether this caller may only look (`read_only`), and whether Neo4j is reachable |
+| `GET` | `/health` | Service status, version, whether others can see it (`public`: `ADMIN_KEY` is set), whether this caller may only look (`read_only`), the largest upload (`max_upload_mb`), and whether Neo4j is reachable |
 | `POST` | `/datasets/example` | Add the bundled synthetic capture. The answer carries its known illicit `seed_wallets`. Calling it again returns the same dataset |
 | `POST` | `/datasets/upload` | Upload a capture (multipart field `file`). Returns `201` with `dataset_id` |
 | `POST` | `/datasets` | Register a file already on disk: `{"path": "data/synthetic/transactions.csv"}`. Only files below `DATA_ROOTS` (default: the project's `data/`) can be named |

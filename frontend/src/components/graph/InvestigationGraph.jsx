@@ -57,7 +57,7 @@ function readPalette(element) {
     textBg: v('--surface', '#ffffff'),
     edge: v('--graph-edge', '#9aa3ae'),
     seed: v('--seed-border', '#111111'),
-    focus: v('--accent', '#2a78d6'),
+    focus: v('--accent-strong', '#1f449c'),
     nodeBorder: v('--surface', '#ffffff'),
     font: v('--font', 'sans-serif').replaceAll("'", '"'), // Cytoscape accepts only double quotes in a font list
   };

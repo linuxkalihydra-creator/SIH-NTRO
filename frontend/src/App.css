@@ -18,14 +18,18 @@
   min-width: 0;
 }
 
+.page-end {
+  margin-top: auto;
+}
+
 .footer {
   display: flex;
   flex-direction: column;
   gap: 1px;
   width: 100%;
   max-width: 1760px;
-  margin: auto auto 0;
-  padding: 4px 20px 20px;
+  margin: 0 auto;
+  padding: 4px 20px 0;
   font-size: 13px;
   color: var(--text-muted);
 }
@@ -34,13 +38,47 @@
   color: inherit;
 }
 
+.credits {
+  padding: 22px 20px 18px;
+  font-size: 15px;
+  text-align: center;
+  text-wrap: balance;
+  color: var(--heading);
+}
+
+.credits strong {
+  font-weight: 700;
+}
+
+/* Where the line does not fit, it breaks before the bracket. */
+.credits span {
+  display: inline-block;
+}
+
+/* The page closes with the three bands that frame the bar at the top. */
+.flag-band {
+  height: 15px;
+  background: linear-gradient(var(--saffron) 33.3%, var(--white) 33.3% 66.6%, var(--green) 66.6%);
+}
+
 .topbar {
   display: flex;
   flex-direction: column;
   gap: 6px;
   padding: 8px 16px;
   background: var(--surface);
-  border-bottom: 1px solid var(--border);
+  border-top: 5px solid var(--saffron);
+  border-bottom: 5px solid var(--green);
+}
+
+/* By day the white bar is the middle band. At night it is dark, so the three bands stand together above it. */
+@media (prefers-color-scheme: dark) {
+  .topbar {
+    padding-top: 17px;
+    border-top: 0;
+    border-bottom: 1px solid var(--border);
+    background: linear-gradient(var(--saffron) 3px, var(--white) 3px 6px, var(--green) 6px 9px, var(--surface) 9px);
+  }
 }
 
 .topbar-row {
@@ -78,14 +116,15 @@
   flex-shrink: 0;
 }
 
-.mark-ground { fill: #1d2b42; }
-.mark-line { fill: none; stroke: #93a3bb; stroke-width: 2.4; }
+.mark-ground { fill: #14245c; }
+.mark-line { fill: none; stroke: #3fb53a; stroke-width: 2.8; }
 .mark-ip { fill: #ffffff; }
-.mark-wallet { fill: #e05252; stroke: #1d2b42; stroke-width: 1.5; }
+.mark-wallet { fill: #ff9933; stroke: #14245c; stroke-width: 1.5; }
 
 .brand-name {
   font-size: 16px;
   font-weight: 650;
+  color: var(--heading);
   white-space: nowrap;
 }
 
@@ -181,8 +220,8 @@
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: var(--accent-strong);
-  border-color: var(--accent-strong);
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
 }
 
 .btn-danger {
@@ -248,6 +287,7 @@ select,
 input[type='search'],
 input[type='text'],
 input[type='number'],
+input[type='password'],
 textarea {
   min-height: 30px;
   padding: 4px 8px;
@@ -624,6 +664,7 @@ tr:hover .copy-button,
 
 .headline {
   max-width: 33em;
+  color: var(--heading);
   font-size: clamp(21px, 1.95vw, 29px);
   font-weight: 600;
   line-height: 1.24;
@@ -639,8 +680,8 @@ tr:hover .copy-button,
   letter-spacing: inherit;
   cursor: pointer;
   text-decoration: underline;
-  text-decoration-color: var(--border-strong);
-  text-decoration-thickness: 2px;
+  text-decoration-color: var(--saffron);
+  text-decoration-thickness: 3px;
   text-underline-offset: 4px;
 }
 
@@ -851,8 +892,8 @@ tr:hover .copy-button,
 }
 
 .alert-item.selected {
-  background: var(--accent-soft);
-  box-shadow: inset 3px 0 0 var(--accent);
+  background: var(--selected);
+  box-shadow: inset 3px 0 0 var(--selected-edge);
 }
 
 .alert-item:focus-visible {
@@ -949,7 +990,12 @@ tr:hover .copy-button,
 .panel-head h2 {
   font-size: 15px;
   font-weight: 650;
+  color: var(--heading);
 }
+
+/* The list and what is open from it, side by side: saffron and green on the white page. */
+.leads-panel { border-top: 3px solid var(--saffron); }
+.inv-panel { border-top: 3px solid var(--green); }
 
 /* Tabs */
 .tabs {
@@ -1090,11 +1136,11 @@ tr:hover .copy-button,
 }
 
 .data-table tbody tr.selected td {
-  background: var(--accent-soft);
+  background: var(--selected);
 }
 
 .data-table tbody tr.selected td:first-child {
-  box-shadow: inset 3px 0 0 var(--accent);
+  box-shadow: inset 3px 0 0 var(--selected-edge);
 }
 
 .data-table tbody tr:focus-visible {
@@ -2070,7 +2116,7 @@ a.btn {
 }
 
 .search-result.active {
-  background: var(--accent-soft);
+  background: var(--selected);
 }
 
 .search-main {
@@ -2476,10 +2522,12 @@ a.btn {
 .start {
   gap: 14px;
   padding: 24px;
+  border-top: 3px solid var(--saffron);
 }
 
 .start h1 {
   margin: 0;
+  color: var(--heading);
   font-size: 24px;
   font-weight: 650;
   line-height: 1.25;
@@ -2518,23 +2566,23 @@ a.btn {
   margin: 0;
 }
 
-.start-fields {
+.file-fields {
   display: grid;
   gap: 8px;
   margin: 0;
 }
 
-.start-fields > div {
+.file-fields > div {
   display: grid;
   grid-template-columns: 160px minmax(0, 1fr);
   gap: 4px 12px;
 }
 
-.start-fields dt {
+.file-fields dt {
   color: var(--text-muted);
 }
 
-.start-fields dd {
+.file-fields dd {
   display: flex;
   flex-wrap: wrap;
   gap: 4px 16px;
@@ -2543,7 +2591,49 @@ a.btn {
 
 @media (max-width: 640px) {
   .start { padding: 16px; }
-  .start-fields > div { grid-template-columns: minmax(0, 1fr); }
+  .file-fields > div { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* ── Upload ──────────────────────────────────────────────────────────── */
+
+.drawer .file-fields > div {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.drop-zone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 26px 16px 20px;
+  border: 2px dashed var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  text-align: center;
+}
+
+.drop-zone.over {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.drop-zone > .icon {
+  color: var(--accent);
+}
+
+.drawer-body > .owner-key {
+  flex: none;
+}
+
+.owner-key {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.owner-key input {
+  width: 100%;
 }
 
 /* ── Leads panel ─────────────────────────────────────────────────────── */

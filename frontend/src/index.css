@@ -1,5 +1,7 @@
 /* Design tokens and base element styles. Light is the default; dark follows the OS.
-   Colour is reserved for evidence: risk levels and the four signals. Everything else is ink on paper. */
+   The page wears the colours of the Indian flag, each with one job: green is for what can be pressed or is
+   switched on, saffron for the item that is open, the navy blue of the wheel for links and headings.
+   Inside the evidence, colour means risk levels and the four signals, and nothing else. */
 
 /* Source Sans 3 and Source Code Pro (SIL Open Font License) are part of the build: the page needs no network
    and has the same line breaks on every machine, whatever fonts it has. */
@@ -32,7 +34,12 @@
 
 :root {
   color-scheme: light;
-  --bg: #f3f4f6;
+  --saffron: #ff9933;         /* bands and marks: the same in both themes, never the colour of a text */
+  --white: #ffffff;
+  --green: #138808;
+  --bg: #fbfbf9;              /* the page runs from saffron through white to green */
+  --bg-top: #ffeed8;
+  --bg-bottom: #e2f3df;
   --surface: #ffffff;
   --surface-2: #f7f8fa;
   --surface-3: #eceef2;
@@ -40,11 +47,15 @@
   --border-strong: #c3c9d2;
   --text: #1b2130;
   --text-muted: #5d6677;
-  --accent: #1d2b42;          /* ink: buttons, active tabs, the selected row */
+  --heading: #14245c;
+  --accent: #138808;          /* buttons, active tabs, progress */
+  --accent-hover: #0f6d06;
+  --accent-soft: rgba(19, 136, 8, 0.1);
   --on-accent: #ffffff;
-  --accent-strong: #24508c;   /* links */
-  --accent-soft: rgba(36, 80, 140, 0.11);
-  --focus: #24508c;
+  --accent-strong: #1f449c;   /* links */
+  --selected: rgba(255, 153, 51, 0.17);
+  --selected-edge: #d97300;
+  --focus: #1f449c;
   --danger: #c0392b;
 
   /* Risk levels (status palette; always paired with a text label). */
@@ -97,6 +108,8 @@
   :root {
     color-scheme: dark;
     --bg: #111317;
+    --bg-top: #2a1e10;
+    --bg-bottom: #10210f;
     --surface: #1a1c21;
     --surface-2: #1f2228;
     --surface-3: #272a31;
@@ -104,10 +117,14 @@
     --border-strong: #454a55;
     --text: #e6e8ec;
     --text-muted: #9aa1ad;
-    --accent: #d5deeb;
-    --on-accent: #14171d;
+    --heading: #f4f6fa;
+    --accent: #5dc458;
+    --accent-hover: #7ed47a;
+    --accent-soft: rgba(93, 196, 88, 0.17);
+    --on-accent: #0b1a0a;
     --accent-strong: #9dc1f0;
-    --accent-soft: rgba(157, 193, 240, 0.16);
+    --selected: rgba(255, 153, 51, 0.17);
+    --selected-edge: #ff9933;
     --focus: #9dc1f0;
     --danger: #e66767;
 
@@ -161,7 +178,7 @@ body {
 }
 
 body {
-  background: var(--bg);
+  background: linear-gradient(var(--bg-top), var(--bg) 460px, var(--bg) calc(100% - 460px), var(--bg-bottom));
   color: var(--text);
   font-family: var(--font);
   font-size: 14px;

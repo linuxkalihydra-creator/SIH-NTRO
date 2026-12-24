@@ -11,7 +11,7 @@ bash deploy/deploy.sh       # puts the committed version online and prints two l
 | Link | For | What it allows |
 |---|---|---|
 | `https://<name>.trycloudflare.com/` | everybody | Look at everything: the analysed example, a replay with its alerts, all leads, graphs, reports and exports. Uploads, analyses, monitoring, deleting and changes to the seeds are refused |
-| `https://<name>.trycloudflare.com/unlock?key=...` | you | Open it once, and for 30 days that browser may change things as well |
+| `https://<name>.trycloudflare.com/unlock?key=...` | you | Open it once, and for 30 days that browser may change things as well. The first link can be unlocked too: **Upload dataset** asks for the part after `key=` |
 
 **Do not upload real captures to it.** Whoever has the first link sees every dataset, and the traffic passes through
 Cloudflare.

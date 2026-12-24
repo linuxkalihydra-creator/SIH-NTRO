@@ -158,18 +158,19 @@ about a minute, with every network call recorded: none went to another machine
 ## 4. Using the dashboard
 
 Everything happens on one page. The bar at the top holds the dataset, the search
-and the buttons Upload, Seeds, Monitor and Report. Below it are the findings in
-one sentence, the ranked leads next to the investigation of the selected one,
-the world map and activity over time, the data quality, and the models with
-their evaluation. An empty installation offers to analyse the bundled example.
+and the buttons Upload dataset, Seeds, Monitor and Report. Below it are the
+findings in one sentence, the ranked leads next to the investigation of the
+selected one, the world map and activity over time, the data quality, and the
+models with their evaluation. An empty installation offers to analyse the
+bundled example.
 
 ![Follow the money: a trace from one wallet through a laundering structure](docs/images/follow-the-money.png)
 
 A typical investigation:
 
-1. **Upload** a capture, or open the demo. The page shows the progress stage by
-   stage. *Data quality* says how the columns were understood and which rows
-   were rejected or repaired, and why.
+1. **Upload dataset**: drop or choose a capture, or open the demo. The page shows
+   the progress stage by stage. *Data quality* says how the columns were
+   understood and which rows were rejected or repaired, and why.
 2. **Add seeds**, if there are any: known illicit addresses, such as a reported
    ransom address (the demo uses `data/synthetic/seed_wallets.txt`). Risk is
    propagated again in about a second. Without seeds the platform still finds

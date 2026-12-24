@@ -4,7 +4,7 @@ import useApi from '../lib/useApi.js';
 import { useDebounced, useDismiss } from '../lib/hooks.js';
 import { LEAD_LABELS, asArray, fmtBytes, fmtPct, isNum, plural, truncateId } from '../lib/format.js';
 import AnalysisProgress from './AnalysisProgress.jsx';
-import { Mark } from './Icon.jsx';
+import Icon, { Mark } from './Icon.jsx';
 import { Menu, RiskBadge, Spinner } from './common.jsx';
 
 const STATUS_TEXT = { running: 'being analysed', monitoring: 'live', failed: 'failed', completed: '' };
@@ -260,15 +260,15 @@ export default function TopBar({
           {health.status === 'error' && (
             <span className="chip chip-bad" role="alert" title="The server did not answer. Start it with ./run.sh; the page reconnects by itself.">Server not reachable</span>
           )}
-          {readOnly && <span className="chip" title="Everything can be looked at. Uploads, analyses, monitoring and changes to the seeds are switched off.">View only</span>}
+          {readOnly && <span className="chip" title="Everything can be looked at. To add datasets, analyse, monitor or change the seeds, choose Upload dataset and enter the owner key.">View only</span>}
           <button
             type="button"
-            className="btn"
+            className="btn btn-primary"
             onClick={onUploadClick}
-            disabled={working || readOnly}
-            title={readOnly ? 'Switched off in this view-only demo' : 'CSV, TSV, JSON, JSON Lines or XML, plain or gzip-compressed'}
+            disabled={working}
+            title={readOnly ? 'Add your own capture. Asks for the owner key once' : 'CSV, TSV, JSON, JSON Lines or XML, plain or gzip-compressed'}
           >
-            Upload
+            <Icon name="upload" size={14} /> Upload dataset
           </button>
           <button type="button" className="btn" onClick={onOpenSeeds} disabled={!datasetId} title={seedCount ? `Known illicit wallets: ${plural(seedCount, 'seed')} in use` : 'Known illicit wallets the analysis starts from'}>
             Seeds {seedCount > 0 && <span className="count-pill">{seedCount}</span>}
