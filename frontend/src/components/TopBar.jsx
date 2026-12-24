@@ -1,39 +1,23 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { EXPORT_KINDS, apiErrorMessage, exportUrl, searchLeads } from '../api/client.js';
+import { EXPORT_KINDS, apiErrorMessage, caseReportUrl, exportUrl, searchLeads } from '../api/client.js';
 import useApi from '../lib/useApi.js';
 import { useDebounced, useDismiss } from '../lib/hooks.js';
-import { LEAD_LABELS, asArray, fmtBytes, fmtPct, isNum, truncateId } from '../lib/format.js';
+import { LEAD_LABELS, asArray, fmtBytes, fmtPct, isNum, plural, truncateId } from '../lib/format.js';
 import AnalysisProgress from './AnalysisProgress.jsx';
-import { RiskBadge, Spinner } from './common.jsx';
+import { Mark } from './Icon.jsx';
+import { Menu, RiskBadge, Spinner } from './common.jsx';
 
-function HealthChip({ health }) {
-  if (health.status === 'loading') return <span className="chip chip-muted">Neo4j: checking…</span>;
-  if (health.status === 'error') {
-    return <span className="chip chip-bad" title="The API did not answer the health check">API unreachable</span>;
-  }
-  const data = health.data || {};
-  const ok = Boolean(data.graph_available);
-  return (
-    <span
-      className={`chip ${ok ? 'chip-good' : 'chip-muted'}`}
-      title={ok
-        ? 'Neo4j is connected: analysed graphs are also stored there'
-        : 'Neo4j is optional. Without it, link-analysis graphs are served from the stored analysis and nothing is lost.'}
-    >
-      <span className={`dot ${ok ? 'dot-good' : 'dot-off'}`} aria-hidden="true" />
-      Neo4j {ok ? 'online' : 'offline'}
-    </span>
-  );
-}
+const STATUS_TEXT = { running: 'being analysed', monitoring: 'live', failed: 'failed', completed: '' };
 
 function datasetLabel(d) {
-  const name = d.filename || d.dataset_id;
-  const state = d.analysis_status === 'completed' ? '' : ` · ${d.analysis_status === 'running' ? 'analysing' : d.analysis_status === 'failed' ? 'failed' : 'not analysed'}`;
-  const records = d.record_count ? ` · ${Number(d.record_count).toLocaleString('en-US')} tx` : '';
-  return `${name}${records}${state}`;
+  const facts = [
+    d.record_count ? `${Number(d.record_count).toLocaleString('en-US')} transactions` : '',
+    STATUS_TEXT[d.analysis_status] ?? 'not analysed',
+  ].filter(Boolean);
+  return `${d.filename || d.dataset_id}${facts.length ? ` (${facts.join(', ')})` : ''}`;
 }
 
-const SHORT_KIND = { wallet: 'Wallet', transaction: 'Tx', ip: 'IP', actor: 'Actor', pattern: 'Pattern' };
+const SHORT_KIND = { wallet: 'Wallet', transaction: 'Tx', ip: 'IP', actor: 'Actor', pattern: 'Structure' };
 
 /** The part of a long id around the match, so the reader sees why it was found. */
 function snippet(id, needle) {
@@ -53,7 +37,7 @@ function snippet(id, needle) {
   };
 }
 
-/** Typeahead over every wallet, transaction, IP, actor and pattern of the dataset. */
+/** Typeahead over every wallet, transaction, IP, actor and structure of the dataset. */
 function SearchBox({ datasetId, enabled, onSelect }) {
   const [text, setText] = useState('');
   const [open, setOpen] = useState(false);
@@ -112,7 +96,7 @@ function SearchBox({ datasetId, enabled, onSelect }) {
   let body = null;
   if (showPop) {
     if (typed.length < 2) {
-      body = <p className="search-note">Type at least two characters of a wallet, transaction, IP, actor or pattern id.</p>;
+      body = <p className="search-note">Type at least two characters of a wallet, transaction, IP, actor or structure id.</p>;
     } else if (results.status === 'error' && !pending) {
       body = <p className="search-note error-text">{apiErrorMessage(results.error, 'Search')}</p>;
     } else if (pending && !items.length) {
@@ -143,7 +127,7 @@ function SearchBox({ datasetId, enabled, onSelect }) {
                   {extra && <span className="search-extra muted" title={extra}>{extra}</span>}
                 </span>
                 {item.type === 'pattern'
-                  ? (isNum(item.risk_score) && <span className="muted small nowrap">strength {fmtPct(item.risk_score / 100)}</span>)
+                  ? (isNum(item.risk_score) && <span className="muted small nowrap">{fmtPct(item.risk_score / 100)} strong</span>)
                   : <RiskBadge score={item.risk_score} level={item.risk_level} compact />}
               </li>
             );
@@ -164,7 +148,7 @@ function SearchBox({ datasetId, enabled, onSelect }) {
         aria-controls={listId}
         aria-autocomplete="list"
         aria-activedescendant={showPop && items.length ? `${listId}-${index}` : undefined}
-        placeholder={enabled ? 'Search wallet, transaction, IP, actor…' : 'Search (analyse a dataset first)'}
+        placeholder={enabled ? 'Search a wallet, transaction, IP or actor' : 'Search (analyse a dataset first)'}
         value={text}
         disabled={!enabled}
         autoComplete="off"
@@ -180,48 +164,33 @@ function SearchBox({ datasetId, enabled, onSelect }) {
 }
 
 const EXPORT_LABELS = {
-  wallets: 'Wallet leads',
-  transactions: 'Transaction leads',
-  actors: 'Actor leads',
-  ips: 'IP leads',
-  patterns: 'Detected patterns',
+  wallets: 'Wallets',
+  transactions: 'Transactions',
+  actors: 'Actors',
+  ips: 'Origin IPs',
+  patterns: 'Structures',
 };
 
-/** Ranked leads of each kind as CSV; plain links, so the browser saves the file. */
-function ExportMenu({ datasetId, enabled }) {
-  const [open, setOpen] = useState(false);
-  const ref = useRef(null);
-  useDismiss(ref, open, () => setOpen(false));
+/** Everything that can be taken out of the page. Plain links: the browser opens or saves what the server sends. */
+function ReportMenu({ datasetId, enabled }) {
   return (
-    <div className="menu" ref={ref}>
-      <button
-        type="button"
-        className="btn"
-        aria-haspopup="true"
-        aria-expanded={open}
-        disabled={!enabled}
-        title={enabled ? 'Download the ranked leads as spreadsheets' : 'Analyse the dataset to export its leads'}
-        onClick={() => setOpen((value) => !value)}
-      >
-        Export <span aria-hidden="true" className="caret">▾</span>
-      </button>
-      {open && (
-        <div className="menu-pop">
-          <p className="menu-title">Ranked leads, CSV</p>
-          <ul>
-            {EXPORT_KINDS.map((kind) => (
-              <li key={kind}>
-                <a href={exportUrl(datasetId, kind)} download={`leads_${kind}.csv`} onClick={() => setOpen(false)}>
-                  <span>{EXPORT_LABELS[kind] || kind}</span>
-                  <span className="muted small">leads_{kind}.csv</span>
-                </a>
-              </li>
-            ))}
-          </ul>
-          <p className="menu-note">Evidence sheets for single leads are in the investigation panel.</p>
-        </div>
-      )}
-    </div>
+    <Menu label="Report" disabled={!enabled} title={enabled ? 'Case report and lists of leads' : 'Analyse the dataset first'}>
+      <a className="menu-main" href={caseReportUrl(datasetId)} target="_blank" rel="noreferrer">
+        <strong>Case report</strong>
+        <span className="muted small">The ten riskiest actors with their evidence, ready to print or save as PDF</span>
+      </a>
+      <p className="menu-title">Ranked leads as spreadsheets</p>
+      <ul>
+        {EXPORT_KINDS.map((kind) => (
+          <li key={kind}>
+            <a href={exportUrl(datasetId, kind)} download={`leads_${kind}.csv`}>
+              <span>{EXPORT_LABELS[kind] || kind}</span>
+              <span className="muted small">CSV</span>
+            </a>
+          </li>
+        ))}
+      </ul>
+    </Menu>
   );
 }
 
@@ -232,6 +201,7 @@ export default function TopBar({
   onUploadClick,
   onAnalyze,
   onOpenSeeds,
+  onOpenMonitor,
   onDelete,
   onSelect,
   seedCount,
@@ -239,11 +209,13 @@ export default function TopBar({
   job,
   analysing,
   analysingThis,
+  monitoring,
   health,
   analysed,
 }) {
   const current = datasets.find((d) => d.dataset_id === datasetId);
   const working = Boolean(busy);
+  const watched = current?.analysis_status === 'monitoring';
 
   // The bar wraps on narrow windows and grows while an analysis runs; sticky panels below follow its real height.
   const barRef = useRef(null);
@@ -260,67 +232,67 @@ export default function TopBar({
 
   return (
     <header className="topbar" ref={barRef}>
-      <div className="brand">
-        <span className="brand-mark" aria-hidden="true">₿</span>
-        <span className="brand-name">Bitcoin Investigation Platform</span>
-      </div>
-
-      <SearchBox key={datasetId || 'none'} datasetId={datasetId} enabled={Boolean(datasetId && analysed)} onSelect={onSelect} />
-
-      <div className="topbar-controls">
-        <div className="control-group">
-          <label className="dataset-select">
-            <span className="sr-only">Dataset</span>
-            <select
-              value={datasetId || ''}
-              onChange={(event) => onDatasetChange(event.target.value)}
-              disabled={!datasets.length || working}
-              title={current ? `${current.filename} (${fmtBytes(current.size_bytes)}) · ${current.dataset_id}` : 'No dataset'}
-            >
-              {!datasets.length && <option value="">No datasets</option>}
-              {datasets.map((d) => (
-                <option key={d.dataset_id} value={d.dataset_id}>{datasetLabel(d)}</option>
-              ))}
-            </select>
-          </label>
-          <button
-            type="button"
-            className="btn btn-ghost btn-danger"
-            onClick={onDelete}
-            disabled={!current || working || analysingThis}
-            title={analysingThis ? 'Wait for the analysis to finish before deleting' : 'Delete this dataset and its stored analysis'}
-          >
-            Delete
-          </button>
+      <div className="topbar-row">
+        <div className="brand">
+          <Mark />
+          <span className="brand-name">Bitcoin Investigation Platform</span>
         </div>
 
-        <div className="control-group">
-          <button type="button" className="btn" onClick={onUploadClick} disabled={working} title="CSV, TSV, JSON, JSON Lines or XML, optionally gzip-compressed">
-            Upload dataset
+        <label className="dataset-select">
+          <span className="sr-only">Dataset</span>
+          <select
+            value={datasetId || ''}
+            onChange={(event) => onDatasetChange(event.target.value)}
+            disabled={!datasets.length || working}
+            title={current ? `${current.filename}${current.size_bytes ? `, ${fmtBytes(current.size_bytes)}` : ''} (${current.dataset_id})` : 'No dataset'}
+          >
+            {!datasets.length && <option value="">No datasets</option>}
+            {datasets.map((d) => (
+              <option key={d.dataset_id} value={d.dataset_id}>{datasetLabel(d)}</option>
+            ))}
+          </select>
+        </label>
+
+        <SearchBox key={datasetId || 'none'} datasetId={datasetId} enabled={Boolean(datasetId && analysed)} onSelect={onSelect} />
+
+        <div className="topbar-actions">
+          {health.status === 'error' && (
+            <span className="chip chip-bad" role="alert" title="The server did not answer. Start it with ./run.sh; the page reconnects by itself.">Server not reachable</span>
+          )}
+          <button type="button" className="btn" onClick={onUploadClick} disabled={working} title="CSV, TSV, JSON, JSON Lines or XML, plain or gzip-compressed">
+            Upload
           </button>
-          <button type="button" className="btn" onClick={onOpenSeeds} disabled={!datasetId} title="Known illicit wallets to trace taint from">
-            Seeds <span className="count-pill">{seedCount}</span>
+          <button type="button" className="btn" onClick={onOpenSeeds} disabled={!datasetId} title={seedCount ? `Known illicit wallets: ${plural(seedCount, 'seed')} in use` : 'Known illicit wallets the analysis starts from'}>
+            Seeds {seedCount > 0 && <span className="count-pill">{seedCount}</span>}
           </button>
           <button
             type="button"
-            className="btn btn-primary"
-            onClick={onAnalyze}
-            disabled={!datasetId || working || analysing}
-            title={analysed ? 'Run the whole pipeline again on this dataset' : 'Run the pipeline: ingestion, correlation, models, scoring'}
+            className="btn"
+            onClick={onOpenMonitor}
+            title={monitoring ? `Monitoring is running: ${monitoring.name}` : 'Watch a folder for new traffic, or play a capture back as if it arrived now'}
           >
-            {analysed ? 'Re-analyze' : 'Analyze'}
+            {monitoring && <span className="live-dot" aria-hidden="true" />}
+            {monitoring ? 'Monitoring' : 'Monitor'}
           </button>
-          <ExportMenu key={datasetId || 'none'} datasetId={datasetId} enabled={Boolean(datasetId && analysed)} />
+          <ReportMenu key={datasetId || 'none'} datasetId={datasetId} enabled={Boolean(datasetId && analysed)} />
+          <Menu label="More actions for this dataset" icon="dots" title="More" disabled={!current}>
+            <ul>
+              <li>
+                <button type="button" onClick={onAnalyze} disabled={working || analysing || watched} title={watched ? 'It is analysed again with every arrival' : undefined}>
+                  {analysed ? 'Analyse again' : 'Analyse'}
+                </button>
+              </li>
+              <li>
+                <button type="button" className="danger" onClick={onDelete} disabled={working || analysingThis || watched} title={watched ? 'Stop monitoring first' : undefined}>
+                  Delete dataset
+                </button>
+              </li>
+            </ul>
+          </Menu>
         </div>
-
-        {busy && (
-          <span className="busy-indicator" role="status">
-            <Spinner /> {busy.label}
-          </span>
-        )}
-        <HealthChip health={health} />
       </div>
 
+      {busy && <p className="busy-indicator" role="status"><Spinner /> {busy.label}</p>}
       {job && <AnalysisProgress job={job} compact />}
     </header>
   );

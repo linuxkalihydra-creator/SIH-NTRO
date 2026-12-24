@@ -1,4 +1,34 @@
-/* Design tokens and base element styles. Light is the default; dark follows the OS. */
+/* Design tokens and base element styles. Light is the default; dark follows the OS.
+   Colour is reserved for evidence: risk levels and the four signals. Everything else is ink on paper. */
+
+/* Source Sans 3 and Source Code Pro (SIL Open Font License) are part of the build: the page needs no network
+   and has the same line breaks on every machine, whatever fonts it has. */
+@font-face {
+  font-family: 'Source Sans 3 Variable';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 200 900;
+  src: url('@fontsource-variable/source-sans-3/files/source-sans-3-latin-wght-normal.woff2') format('woff2-variations');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: 'Source Sans 3 Variable';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 200 900;
+  src: url('@fontsource-variable/source-sans-3/files/source-sans-3-latin-ext-wght-normal.woff2') format('woff2-variations');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+@font-face {
+  font-family: 'Source Code Pro Variable';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 200 900;
+  src: url('@fontsource-variable/source-code-pro/files/source-code-pro-latin-wght-normal.woff2') format('woff2-variations');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
 
 :root {
   color-scheme: light;
@@ -10,10 +40,11 @@
   --border-strong: #c3c9d2;
   --text: #1b2130;
   --text-muted: #5d6677;
-  --accent: #2a78d6;
-  --accent-strong: #1c5cab;
-  --accent-soft: rgba(42, 120, 214, 0.14);
-  --focus: #1c5cab;
+  --accent: #1d2b42;          /* ink: buttons, active tabs, the selected row */
+  --on-accent: #ffffff;
+  --accent-strong: #24508c;   /* links */
+  --accent-soft: rgba(36, 80, 140, 0.11);
+  --focus: #24508c;
   --danger: #c0392b;
 
   /* Risk levels (status palette; always paired with a text label). */
@@ -48,16 +79,18 @@
   --graph-edge: #a3abb6;
   --seed-border: #111418;
 
-  /* Charts: one series colour for "all", the critical status colour for "flagged" (validated pair). */
-  --chart-all: #2a78d6;
+  /* Charts: grey for all traffic (context), the critical colour for the flagged part (emphasis). */
+  --chart-all: #7f8b9d;
   --chart-flagged: var(--risk-critical);
   --chart-grid: #e4e6ea;
   --chart-axis: #b6bcc6;
+  --map-land: #e2e6eb;
+  --map-border: #ffffff;
 
   --radius: 6px;
   --shadow: 0 4px 14px rgba(20, 28, 40, 0.12);
-  --font: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
-  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  --font: 'Source Sans 3 Variable', system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans', Arial, sans-serif;
+  --mono: 'Source Code Pro Variable', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -71,10 +104,11 @@
     --border-strong: #454a55;
     --text: #e6e8ec;
     --text-muted: #9aa1ad;
-    --accent: #3987e5;
-    --accent-strong: #6da7ec;
-    --accent-soft: rgba(57, 135, 229, 0.22);
-    --focus: #86b6ef;
+    --accent: #d5deeb;
+    --on-accent: #14171d;
+    --accent-strong: #9dc1f0;
+    --accent-soft: rgba(157, 193, 240, 0.16);
+    --focus: #9dc1f0;
     --danger: #e66767;
 
     --risk-critical: #e05252;
@@ -105,9 +139,11 @@
     --graph-edge: #5a616d;
     --seed-border: #f4f6f8;
 
-    --chart-all: #3987e5;
+    --chart-all: #7a8698;
     --chart-grid: #2a2d34;
     --chart-axis: #4a505b;
+    --map-land: #2b2f37;
+    --map-border: #1a1c21;
     --shadow: 0 4px 14px rgba(0, 0, 0, 0.5);
   }
 }
@@ -128,7 +164,7 @@ body {
   background: var(--bg);
   color: var(--text);
   font-family: var(--font);
-  font-size: 13px;
+  font-size: 14px;
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
   overflow-x: hidden;

@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import Icon from './Icon.jsx';
 
 /**
  * Compact sortable table.
@@ -62,9 +63,7 @@ export default function DataTable({
                   {column.sort ? (
                     <button type="button" className="sort-button" onClick={() => toggleSort(column)}>
                       {column.label}
-                      <span className="sort-indicator" aria-hidden="true">
-                        {active ? (sort.dir === 'asc' ? '▲' : '▼') : '↕'}
-                      </span>
+                      <Icon name={active ? sort.dir : 'sort'} size={12} className={active ? 'sort-active' : 'sort-idle'} />
                     </button>
                   ) : (
                     column.label

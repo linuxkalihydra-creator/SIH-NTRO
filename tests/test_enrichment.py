@@ -95,6 +95,28 @@ def test_resolver_handles_private_invalid_and_empty_addresses(tmp_path):
     assert ip_scope("127.0.0.1") == "loopback" and ip_scope("8.8.8.8") == "global" and ip_scope("2001:4860:4860::8888") == "global"
 
 
+def test_the_bundled_database_works_compressed_and_offline(monkeypatch, tmp_path):
+    from backend.enrichment.geoip import BUNDLED_ASN_DB, BUNDLED_COUNTRY_DB, PROJECT_ROOT, country_db_path, describe_databases
+    from scripts.generate_dataset import NETWORK_ASN, NETWORK_COUNTRY
+
+    monkeypatch.delenv("GEOIP_COUNTRY_DB")
+    monkeypatch.delenv("GEOIP_ASN_DB")
+    monkeypatch.chdir(tmp_path)  # also found when the program is started from somewhere else
+    assert country_db_path().is_file()
+    country, asn = PROJECT_ROOT / BUNDLED_COUNTRY_DB, PROJECT_ROOT / BUNDLED_ASN_DB
+    described = describe_databases(country, asn)
+    assert described["country"]["name"] == "DB-IP Lite (country)" and described["asn"]["name"] == "DB-IP Lite (ASN)"
+    assert described["country"]["built"] >= "2026-01-01"
+    resolver = IpResolver(country, asn)
+    try:
+        found = {network: resolver.lookup(str(network[7])) for network in NETWORK_COUNTRY}
+    finally:
+        resolver.close()
+    # The synthetic capture logs what this database says about its networks (a later edition may move a few of them).
+    agree = [info.country == NETWORK_COUNTRY[network] and info.asn == NETWORK_ASN[network] and info.as_org != "" for network, info in found.items()]
+    assert len(agree) == 64 and sum(agree) >= 58
+
+
 def test_orchestrator_uses_configured_geoip_database(tmp_path):
     import json
 

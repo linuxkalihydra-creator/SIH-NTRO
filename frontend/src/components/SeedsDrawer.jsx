@@ -1,28 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { parseIds } from '../lib/format.js';
-import { CopyButton } from './common.jsx';
+import { CopyButton, Drawer } from './common.jsx';
+import Icon from './Icon.jsx';
 
 export default function SeedsDrawer({ seeds, analysed, busy, unknownSeeds, onApply, onClose, onSelectWallet }) {
   const [draft, setDraft] = useState(() => [...seeds]);
   const [text, setText] = useState('');
   const [fileError, setFileError] = useState(null);
-  const dialogRef = useRef(null);
   const fileRef = useRef(null);
-  const onCloseRef = useRef(onClose);
-  useEffect(() => { onCloseRef.current = onClose; }, [onClose]);
-
-  useEffect(() => {
-    const previous = document.activeElement;
-    dialogRef.current?.querySelector('textarea')?.focus();
-    const onKey = (event) => {
-      if (event.key === 'Escape') onCloseRef.current();
-    };
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('keydown', onKey);
-      previous?.focus?.();
-    };
-  }, []);
 
   const addIds = (ids) => setDraft((current) => [...new Set([...current, ...ids])]);
   const pasted = parseIds(text);
@@ -47,17 +32,12 @@ export default function SeedsDrawer({ seeds, analysed, busy, unknownSeeds, onApp
   };
 
   return (
-    <div className="overlay" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <aside className="drawer" role="dialog" aria-modal="true" aria-labelledby="seeds-title" ref={dialogRef}>
-        <div className="drawer-head">
-          <h2 id="seeds-title">Seed wallets</h2>
-          <button type="button" className="icon-button" onClick={onClose} aria-label="Close seeds">✕</button>
-        </div>
+    <Drawer id="seeds-title" title="Known illicit wallets (seeds)" onClose={onClose} focus="textarea">
         <p className="muted small">
-          Seeds are known-illicit wallets; their risk is propagated through the transaction graph to connected wallets.
+          Wallets you already know to be illicit. Their money is traced forward in time, and every score is computed again. Leads are found without seeds too.
         </p>
         {!analysed && (
-          <p className="note small">This dataset is not analysed yet — seeds you apply here are sent with the next Analyze run.</p>
+          <p className="note small">This dataset has not been analysed yet. The seeds are used when you run the analysis.</p>
         )}
 
         <label className="field-label" htmlFor="seed-input">Add wallet ids (one per line or comma separated)</label>
@@ -86,16 +66,16 @@ export default function SeedsDrawer({ seeds, analysed, busy, unknownSeeds, onApp
               if (file) loadFile(file);
             }}
           />
-          <button type="button" className="btn btn-small" onClick={() => fileRef.current?.click()}>Load .txt / .csv</button>
+          <button type="button" className="btn btn-small" onClick={() => fileRef.current?.click()}>Load a file</button>
           {draft.length > 0 && (
-            <button type="button" className="btn btn-small btn-ghost" onClick={() => setDraft([])}>Clear all</button>
+            <button type="button" className="btn btn-small" onClick={() => setDraft([])}>Clear all</button>
           )}
         </div>
         {fileError && <p className="error-text small">{fileError}</p>}
 
         <h3 className="drawer-subhead">Seeds to apply ({draft.length})</h3>
         {draft.length === 0 ? (
-          <p className="muted small">No seed wallets. Risk is then based on anomaly, pattern and network signals only.</p>
+          <p className="muted small">No seed wallets. Leads then rest on unusual behaviour, detected structures and network evidence alone.</p>
         ) : (
           <ul className="seed-list">
             {draft.map((id) => (
@@ -105,7 +85,7 @@ export default function SeedsDrawer({ seeds, analysed, busy, unknownSeeds, onApp
                 </button>
                 {unknown.has(id) && <span className="chip chip-warn chip-small">not in dataset</span>}
                 <CopyButton text={id} />
-                <button type="button" className="icon-button" onClick={() => setDraft((c) => c.filter((s) => s !== id))} aria-label={`Remove seed ${id}`}>✕</button>
+                <button type="button" className="icon-button" onClick={() => setDraft((c) => c.filter((s) => s !== id))} aria-label={`Remove seed ${id}`}><Icon name="close" size={14} /></button>
               </li>
             ))}
           </ul>
@@ -123,10 +103,9 @@ export default function SeedsDrawer({ seeds, analysed, busy, unknownSeeds, onApp
         <div className="drawer-foot">
           <button type="button" className="btn" onClick={onClose}>Close</button>
           <button type="button" className="btn btn-primary" onClick={apply} disabled={busy || !changed}>
-            {busy ? 'Working…' : analysed ? 'Apply & re-score' : 'Save for analysis'}
+            {busy ? 'Working…' : analysed ? 'Apply seeds' : 'Save for the analysis'}
           </button>
         </div>
-      </aside>
-    </div>
+    </Drawer>
   );
 }

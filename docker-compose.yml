@@ -46,7 +46,8 @@ services:
       DATASET_STORE_DIR: /app/data/raw/uploads
     volumes:
       - platform-data:/app/data/raw/uploads
-      - ./data/geoip:/app/data/geoip:ro        # DB-IP Lite / GeoLite2 .mmdb files, if downloaded
+      - ./data/geoip:/app/data/geoip:ro        # bundled DB-IP Lite, or newer .mmdb files placed there
+      - ./data/inbox:/app/data/inbox:ro        # the folder that "Monitor > Watch a folder" reads
 
 volumes:
   neo4j-data:

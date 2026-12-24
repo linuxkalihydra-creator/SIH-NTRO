@@ -17,6 +17,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import cytoscape from 'cytoscape';
 import { fmtAsn, fmtBtc, fmtBtcShort, fmtPct, fmtScore, fmtTime, isNum, normLevel } from '../../lib/format.js';
+import Icon from '../Icon.jsx';
 import './InvestigationGraph.css';
 
 const LEVELS = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'];
@@ -26,13 +27,19 @@ const FLOW_EDGES = new Set(['INPUT_FROM', 'OUTPUT_TO']);
 const SIZE = { CRITICAL: 32, HIGH: 28, MEDIUM: 24, LOW: 20 };
 const LAYER_GAP = 86;      // between successive steps of a flow
 const LAYER_GAP_WIDE = 150; // the same for a short flow, which is drawn zoomed in
-const ROW_GAP = 46;        // between nodes of one step
-const ROW_BLOCK_GAP = 64;  // between the rows of a wrapped flow
+const ROW_GAP = [38, 54, 72]; // between nodes of one step, by the number of label lines under the upper one
+const ROW_BLOCK_GAP = 76;  // between the rows of a wrapped flow
 const IP_BAND = 70;        // from a row of the flow down to its IPs
 const IP_LANE = 44;
-const IP_GAP = 92;
-const FOLD_AT = 9;         // a step with more nodes than this is folded into sub-columns
+const IP_LABEL = 96;       // px on the screen that the label of an IP takes, with some air
+const WRAP_FROM = 11;      // a flow with fewer steps is never wrapped
+const FOLD_AT = 9;         // a step with more nodes than this is folded into sub-columns ...
+const FOLD_ROW = 46;       // ... unless the canvas is tall enough to give each of them this many px
 const SUB_GAP = 76;        // between those sub-columns
+const LABEL = 11;          // px on the screen, whatever the zoom
+const LABEL_EDGE = 10.5;
+const LABEL_FOCUS = 13;
+const MARGIN = 26;         // around a fitted graph
 
 // Colours come from CSS custom properties so the canvas follows light/dark mode.
 function readPalette(element) {
@@ -52,10 +59,16 @@ function readPalette(element) {
     seed: v('--seed-border', '#111111'),
     focus: v('--accent', '#2a78d6'),
     nodeBorder: v('--surface', '#ffffff'),
+    font: v('--font', 'sans-serif').replaceAll("'", '"'), // Cytoscape accepts only double quotes in a font list
   };
 }
 
-function buildStylesheet(labelsVisible, p) {
+/** Labels keep their size on the screen while zooming; only far out do they shrink, and then disappear. */
+const labelScale = (zoom) => 1 / Math.min(1.6, Math.max(0.6, zoom));
+
+/** `scale()` is read again at every style update, see labelScale. */
+function buildStylesheet(labelsVisible, p, scale) {
+  const px = (size) => () => size * scale();
   const levelStyles = LEVELS.map((level) => ({
     selector: `node[level = "${level}"]`,
     style: { 'background-color': p[level] },
@@ -66,17 +79,17 @@ function buildStylesheet(labelsVisible, p) {
       style: {
         label: labelsVisible ? 'data(label)' : '',
         color: p.text,
-        'font-size': 9,
-        'font-family': 'system-ui, -apple-system, "Segoe UI", sans-serif',
+        'font-size': px(LABEL),
+        'font-family': p.font,
         'text-valign': 'bottom',
         'text-halign': 'center',
-        'text-margin-y': 4,
+        'text-margin-y': 3,
         'text-background-color': p.textBg,
         'text-background-opacity': 0.8,
         'text-background-padding': '1px',
         'text-wrap': 'ellipsis',
-        'text-max-width': 96,
-        'min-zoomed-font-size': 7,
+        'text-max-width': px(116),
+        'min-zoomed-font-size': 7.5,
         'background-color': p.none,
         'border-width': 1.5,
         'border-color': p.nodeBorder,
@@ -108,7 +121,7 @@ function buildStylesheet(labelsVisible, p) {
       style: {
         width: 40,
         height: 40,
-        'font-size': 11,
+        'font-size': px(LABEL_FOCUS),
         'font-weight': 'bold',
         // Above the node: the row of labels under its neighbours stays clear of the longer, bolder focus label.
         'text-valign': 'top',
@@ -120,6 +133,16 @@ function buildStylesheet(labelsVisible, p) {
         'z-index': 20,
       },
     },
+    // Where a flow begins or ends, the amount stands with the wallet and not on the (often steep) line to it.
+    ...(labelsVisible ? [
+      { selector: 'node.end-below', style: { label: 'data(caption)', 'text-wrap': 'wrap' } },
+      {
+        selector: 'node.end-right, node.end-left',
+        style: { label: 'data(captionLine)', 'text-valign': 'center', 'text-margin-y': 0, 'text-max-width': px(210) },
+      },
+      { selector: 'node.end-right', style: { 'text-halign': 'right', 'text-margin-x': 7 } },
+      { selector: 'node.end-left', style: { 'text-halign': 'left', 'text-margin-x': -7 } },
+    ] : []),
     { selector: 'node[?isFocus][type = "Transaction"]', style: { width: 36, height: 26 } },
     { selector: 'node[?isFocus][type = "IP"]', style: { width: 34, height: 34 } },
     {
@@ -133,13 +156,14 @@ function buildStylesheet(labelsVisible, p) {
         'curve-style': 'bezier',
         opacity: 0.85,
         label: labelsVisible ? 'data(edgeLabel)' : '',
-        'font-size': 8,
+        'font-size': px(LABEL_EDGE),
+        'font-family': p.font,
         color: p.text,
         'text-background-color': p.textBg,
         'text-background-opacity': 0.75,
         'text-background-padding': '1px',
         'text-rotation': 'autorotate',
-        'min-zoomed-font-size': 8,
+        'min-zoomed-font-size': 9,
       },
     },
     {
@@ -150,6 +174,7 @@ function buildStylesheet(labelsVisible, p) {
       selector: 'edge[type = "RELAYED_BY"]',
       style: { 'line-style': 'dotted', 'target-arrow-shape': 'none', width: 1, opacity: 0.45 },
     },
+    { selector: 'edge.end-edge', style: { label: '' } },
     { selector: '.hl', style: { 'line-color': p.focus, 'target-arrow-color': p.focus, opacity: 1, 'z-index': 15 } },
     { selector: 'node.dim', style: { opacity: 0.25 } },
     { selector: 'edge.dim', style: { opacity: 0.12 } },
@@ -302,9 +327,11 @@ function spread(wanted, gap) {
  * so the picture reads as "where the money went". The largest flow runs along the top of
  * each step and the smaller ones hang below it. A chain too long for the canvas continues
  * on the next row in the opposite direction (the turn stays a short edge), and the IPs sit
- * in a band under the transactions they announced.
+ * in a band under the transactions they announced. ``ends`` says on which side the wallets at
+ * the ends of the flow carry their label: beside the first and last step, below anywhere else.
  */
 function flowPositions(nodes, edges, viewport) {
+  const foldAt = Math.max(FOLD_AT, Math.floor(viewport.height / FOLD_ROW));
   const info = new Map(nodes.map((n) => [n.data.id, n.data]));
   const out = new Map(nodes.map((n) => [n.data.id, []]));
   const inc = new Map(nodes.map((n) => [n.data.id, []]));
@@ -351,21 +378,24 @@ function flowPositions(nodes, edges, viewport) {
   }
 
   const positions = {};
+  const ends = new Map();
   let offsetY = 0;
   components.forEach((members, componentIndex) => {
-    // 1. Layers: longest path (Kahn); a cycle is broken at the node with the fewest unmet inputs.
+    // 1. Layers: longest path (Kahn). An address that is used again makes a loop. Money only moves forward in time,
+    //    so a loop is entered at its earliest transaction: what that one spends must have arrived before.
     const unmet = new Map(members.map((id) => [id, inc.get(id).length]));
     const layer = new Map();
     const done = new Set();
     const order = [];
+    const byTime = members.filter((id) => info.get(id).type === 'Transaction')
+      .sort((a, b) => info.get(a).timestamp.localeCompare(info.get(b).timestamp));
     let ready = members.filter((id) => unmet.get(id) === 0);
     while (order.length < members.length) {
       if (!ready.length) {
-        let best = null;
-        for (const id of members) {
-          if (!done.has(id) && (best === null || unmet.get(id) < unmet.get(best))) best = id;
-        }
-        ready = [best];
+        const earliest = byTime.find((id) => !done.has(id));
+        const spent = earliest ? inc.get(earliest).filter((id) => !done.has(id)) : [];
+        if (spent.length) ready = [...spent];
+        else ready = [earliest || members.find((id) => !done.has(id))];
       }
       const id = ready.shift();
       if (done.has(id)) continue;
@@ -396,6 +426,22 @@ function flowPositions(nodes, edges, viewport) {
     }
     for (let index = 0; index < layers.length; index += 1) layers[index] = (layers[index] || []).sort(compare);
 
+    const wraps = layers.length >= WRAP_FROM;
+    layers.forEach((ids, index) => {
+      if (ids.length > foldAt) return;
+      for (const id of ids) {
+        if (info.get(id).type !== 'Wallet' || info.get(id).isFocus || out.get(id).length + inc.get(id).length !== 1) continue;
+        if (!wraps && index === layers.length - 1 && inc.get(id).length) ends.set(id, 'right');
+        else if (!wraps && index === 0 && out.get(id).length) ends.set(id, 'left');
+        else ends.set(id, 'below');
+      }
+    });
+    const gapUnder = (id) => {
+      const side = ends.get(id);
+      if (side) return ROW_GAP[side === 'below' ? 2 : 0];
+      return ROW_GAP[info.get(id).type === 'Wallet' ? 1 : 0];
+    };
+
     // 2. Position inside each layer. Sweep away from the focus (forward for "where it went",
     //    backward for "where it came from"): a node sits level with what it is attached to,
     //    the largest flow first, the others stacked below.
@@ -417,18 +463,18 @@ function flowPositions(nodes, edges, viewport) {
       const sorted = [...anchored, ...loose];
       for (const item of sorted) {
         let value = 0;
-        if (item.wanted === null) value = cursor === null ? 0 : cursor + ROW_GAP;
-        else value = cursor === null ? item.wanted : Math.max(item.wanted, cursor + ROW_GAP);
+        if (item.wanted === null) value = cursor ?? 0;
+        else value = cursor === null ? item.wanted : Math.max(item.wanted, cursor);
         across.set(item.id, value);
-        cursor = value;
+        cursor = value + gapUnder(item.id);
       }
       // A big fan (the many inputs of a CoinJoin, a batch payout): zig-zag it over a few sub-columns
       // so it takes a third of the height. The sub-columns grow away from the side it is attached to.
-      if (sorted.length > FOLD_AT) {
-        const columns = Math.min(3, Math.ceil(sorted.length / FOLD_AT));
+      if (sorted.length > foldAt) {
+        const columns = Math.min(3, Math.ceil(sorted.length / foldAt));
         const start = across.get(sorted[0].id);
         sorted.forEach((item, position) => {
-          across.set(item.id, start + (position * ROW_GAP) / columns);
+          across.set(item.id, start + (position * ROW_GAP[1]) / columns);
           column.set(item.id, position % columns);
         });
         const feeding = sorted.filter((item) => out.get(item.id).some((other) => layer.get(other) > index)).length;
@@ -439,8 +485,13 @@ function flowPositions(nodes, edges, viewport) {
     // 3. Rows: wrap a long chain when that lets the whole picture be drawn clearly larger.
     const linkedIps = [...ipLinks.entries()]
       .filter(([ip, sources]) => !positions[ip] && componentOf.get(sources[0]) === componentIndex)
-      .map(([ip, sources]) => ({ ip, sources: sources.filter((source) => componentOf.get(source) === componentIndex) }));
-    const band = linkedIps.length ? IP_BAND + 2 * IP_LANE : 0;
+      .map(([ip, linked]) => {
+        const sources = linked.filter((source) => componentOf.get(source) === componentIndex);
+        return { ip, sources, firstLayer: Math.min(...sources.map((source) => layer.get(source))) };
+      });
+    const ipGap = (zoom) => IP_LABEL * labelScale(zoom);
+    const lanesFor = (count, span, gap) => Math.ceil((count * gap) / Math.max((span - 1) * LAYER_GAP + 150, 3 * gap));
+    const bandFor = (lanes) => (lanes ? IP_BAND + (lanes - 1) * IP_LANE : 0);
     const extent = (from, to) => {
       let top = Infinity;
       let bottom = -Infinity;
@@ -456,13 +507,15 @@ function flowPositions(nodes, edges, viewport) {
     let bestZoom = 0;
     for (let candidate = 1; candidate <= 6; candidate += 1) {
       const span = Math.ceil(layers.length / candidate);
-      if (candidate > 1 && span < 6) break;
+      if (candidate > 1 && (!wraps || span < 6)) break;
+      const width = (span - 1) * LAYER_GAP + 150;
+      const gap = ipGap(viewport.width / width);
       let height = 0;
       for (let from = 0; from < layers.length; from += span) {
         const [top, bottom] = extent(from, Math.min(layers.length, from + span));
-        height += bottom - top + band + ROW_BLOCK_GAP;
+        const count = linkedIps.filter((item) => item.firstLayer >= from && item.firstLayer < from + span).length;
+        height += bottom - top + bandFor(lanesFor(count, span, gap)) + ROW_BLOCK_GAP;
       }
-      const width = (span - 1) * LAYER_GAP + 150;
       const zoom = Math.min(viewport.width / width, viewport.height / height, 1.6);
       if (zoom > bestZoom * 1.2) {
         bestZoom = zoom;
@@ -508,22 +561,22 @@ function flowPositions(nodes, edges, viewport) {
       const rowBottom = bottom - top + blockTop;
       // IPs that first announced a transaction of this row: under it, side by side, in as few lanes as fit.
       const here = linkedIps
-        .map((item) => ({ ...item, firstLayer: Math.min(...item.sources.map((source) => layer.get(source))) }))
         .filter((item) => item.firstLayer >= from && item.firstLayer < to)
         .map((item) => {
           const inRow = item.sources.filter((source) => layer.get(source) >= from && layer.get(source) < to);
           return { ip: item.ip, x: mean(inRow.map((source) => positions[source].x)) };
         })
         .sort((a, b) => a.x - b.x || a.ip.localeCompare(b.ip));
-      const lanes = Math.max(1, Math.ceil((here.length * IP_GAP) / Math.max((to - from - 1) * stepWidth + 150, 3 * IP_GAP)));
+      const gap = ipGap(bestZoom);
+      const lanes = lanesFor(here.length, per, gap);
       for (let lane = 0; lane < lanes; lane += 1) {
         const inLane = here.filter((_, index) => index % lanes === lane);
-        const xs = spread(inLane.map((item) => item.x), IP_GAP);
+        const xs = spread(inLane.map((item) => item.x), gap);
         inLane.forEach((item, index) => {
           positions[item.ip] = { x: xs[index], y: rowBottom + IP_BAND + lane * IP_LANE };
         });
       }
-      blockTop = rowBottom + (here.length ? IP_BAND + lanes * IP_LANE : 0) + ROW_BLOCK_GAP;
+      blockTop = rowBottom + bandFor(lanes) + ROW_BLOCK_GAP;
     }
     offsetY = blockTop + 30;
   });
@@ -532,11 +585,27 @@ function flowPositions(nodes, edges, viewport) {
   let spare = 0;
   for (const n of nodes) {
     if (!positions[n.data.id]) {
-      positions[n.data.id] = { x: spare * IP_GAP, y: offsetY };
+      positions[n.data.id] = { x: spare * IP_LABEL, y: offsetY };
       spare += 1;
     }
   }
-  return positions;
+  return { positions, ends };
+}
+
+/** Write the amount next to the wallets where the flow begins or ends, instead of on the line that leads there. */
+function captionEnds(cy, ends) {
+  cy.batch(() => {
+    cy.elements().removeClass('end-below end-left end-right end-edge');
+    ends.forEach((side, id) => {
+      const node = cy.getElementById(id);
+      const edge = node.connectedEdges().filter((item) => FLOW_EDGES.has(item.data('type')));
+      if (edge.length !== 1 || !edge.data('edgeLabel')) return;
+      const amount = `${edge.data('edgeLabel')} BTC`;
+      node.data({ caption: `${node.data('label')}\n${amount}`, captionLine: `${node.data('label')}  ${amount}` });
+      node.addClass(`end-${side}`);
+      edge.addClass('end-edge');
+    });
+  });
 }
 
 function forceOptions(nodeCount) {
@@ -561,21 +630,92 @@ function forceOptions(nodeCount) {
   };
 }
 
+/**
+ * A force-directed layout has no reading direction: its longer axis is turned to the horizontal,
+ * so that most of the value runs from left to right.
+ */
+function turnRightward(cy, at) {
+  const points = [...at.values()];
+  const cx = mean(points.map((point) => point.x));
+  const cy0 = mean(points.map((point) => point.y));
+  let xx = 0;
+  let yy = 0;
+  let xy = 0;
+  for (const point of points) {
+    point.x -= cx;
+    point.y -= cy0;
+    xx += point.x ** 2;
+    yy += point.y ** 2;
+    xy += point.x * point.y;
+  }
+  const angle = 0.5 * Math.atan2(2 * xy, xx - yy);
+  for (const point of points) {
+    const { x, y } = point;
+    point.x = x * Math.cos(angle) + y * Math.sin(angle);
+    point.y = y * Math.cos(angle) - x * Math.sin(angle);
+  }
+  let rightward = 0;
+  cy.edges().forEach((edge) => {
+    if (FLOW_EDGES.has(edge.data('type'))) rightward += at.get(edge.target().id()).x - at.get(edge.source().id()).x;
+  });
+  if (rightward < 0) for (const point of points) point.x = -point.x;
+}
+
+/** Stretch a layout towards the shape of the canvas, which gives the labels the room that would stay empty. */
+function fillCanvas(cy, { turn = false, most = 1.8 } = {}) {
+  const linked = cy.nodes().filter((node) => node.degree() > 0);
+  if (linked.length < 3) return;
+  const at = new Map(linked.map((node) => [node.id(), { ...node.position() }]));
+  if (turn) turnRightward(cy, at);
+  const points = [...at.values()];
+  const range = (key) => {
+    const values = points.map((point) => point[key]);
+    return [Math.min(...values), Math.max(...values)];
+  };
+  const [left, right] = range('x');
+  const [top, bottom] = range('y');
+  const width = Math.max(1, right - left);
+  const height = Math.max(1, bottom - top);
+  const wanted = (cy.width() - 2 * MARGIN - 90) / Math.max(1, cy.height() - 2 * MARGIN - 40); // labels stand out at the sides
+  const stretchX = Math.min(most, Math.max(1, (wanted * height) / width));
+  const stretchY = Math.min(most, Math.max(1, width / (wanted * height)));
+  linked.positions((node) => {
+    const point = at.get(node.id());
+    return { x: (point.x - left) * stretchX, y: (point.y - top) * stretchY };
+  });
+  // Wallets without a transaction in view stand in rows of their own underneath.
+  const perRow = Math.max(1, Math.floor((width * stretchX) / 110));
+  cy.nodes().filter((node) => node.degree() === 0).positions((_, index) => ({
+    x: (index % perRow) * 110,
+    y: height * stretchY + 90 + Math.floor(index / perRow) * 50,
+  }));
+}
+
+/** Fit, let the labels take their size for the new zoom, and fit again with them. */
+function fitView(cy) {
+  for (let round = 0; round < 3; round += 1) {
+    cy.fit(undefined, MARGIN);
+    if (cy.zoom() > 1.6) cy.zoom(1.6);
+    cy.emit('resizelabels');
+  }
+  cy.center();
+}
+
 function applyLayout(cy, elements, mode) {
   if (mode === 'flow') {
     const viewport = { width: Math.max(200, cy.width() - 56), height: Math.max(160, cy.height() - 56) };
-    const positions = flowPositions(elements.nodes, elements.edges, viewport);
-    cy.layout({ name: 'preset', positions: (node) => positions[node.id()], fit: true, padding: 28, animate: false }).run();
+    const { positions, ends } = flowPositions(elements.nodes, elements.edges, viewport);
+    captionEnds(cy, ends);
+    cy.layout({ name: 'preset', positions: (node) => positions[node.id()], fit: false, animate: false }).run();
+    fillCanvas(cy, { most: 1.5 });
   } else {
     const positions = ringPositions(elements.nodes, elements.edges);
+    captionEnds(cy, new Map());
     cy.nodes().positions((node) => positions[node.id()]);
     cy.layout(forceOptions(elements.nodes.length)).run();
+    fillCanvas(cy, { turn: true });
   }
-  cy.fit(undefined, 28);
-  if (cy.zoom() > 1.6) {
-    cy.zoom(1.6);
-    cy.center();
-  }
+  fitView(cy);
 }
 
 function useColorSchemeVersion() {
@@ -605,25 +745,25 @@ function NodeTip({ tip }) {
   const flags = [
     tip.isFocus && 'focus of this graph',
     tip.isSeed && 'seed wallet',
-    tip.service && 'service-like wallet',
+    tip.service && 'service wallet',
     tip.isRelay && 'relay node',
   ].filter(Boolean);
-  const where = [tip.country, fmtAsn(tip.asn, tip.asOrg) !== '—' ? fmtAsn(tip.asn, tip.asOrg) : ''].filter(Boolean).join(' · ');
+  const where = [tip.country, fmtAsn(tip.asn, tip.asOrg) !== '—' ? fmtAsn(tip.asn, tip.asOrg) : ''].filter(Boolean).join(', ');
   return (
     <>
       <div className="graph-tooltip-head">
         <strong>{tip.type === 'IP' ? 'IP address' : tip.type}</strong>
-        {flags.length > 0 && <span className="muted">{flags.join(' · ')}</span>}
+        {flags.length > 0 && <span className="muted">{flags.join(', ')}</span>}
       </div>
       <code className="graph-tooltip-id">{tip.id}</code>
       <div>
         Risk <strong>{fmtScore(tip.riskScore)}</strong>{tip.level && <span> ({tip.level})</span>}
       </div>
       {tip.type === 'Transaction' && tip.timestamp && <div>{fmtTime(tip.timestamp)} UTC</div>}
-      {tip.type === 'Wallet' && tip.actorId && <div className="muted">Actor {tip.actorId}{tip.entityId ? ` · entity ${tip.entityId}` : ''}</div>}
+      {tip.type === 'Wallet' && tip.actorId && <div className="muted">Actor {tip.actorId}{tip.entityId ? `, entity ${tip.entityId}` : ''}</div>}
       {tip.type === 'IP' && where && <div>{where}</div>}
       {tip.isRelay && <div className="muted">Mostly passes on other parties’ transactions; not treated as their creator.</div>}
-      {tip.traceStopped && <div><strong>Trace stops:</strong> service pools funds</div>}
+      {tip.traceStopped && <div><strong>The trace stops here:</strong> a service pools the funds of many users</div>}
       {!tip.isFocus && <div className="muted">Click to open</div>}
     </>
   );
@@ -635,7 +775,7 @@ function EdgeTip({ tip }) {
   if (tip.type === 'OBSERVED_IN') {
     return (
       <>
-        <div><strong>First seen</strong> from this IP</div>
+        <div><strong>Came from</strong> this IP</div>
         {isNum(tip.confidence) && <div>Origin confidence {fmtPct(tip.confidence)}</div>}
         <div className="muted">{tip.attributed ? 'Attributed to the spending wallets' : 'Not attributed: the creator was probably not observed'}</div>
       </>
@@ -656,7 +796,7 @@ export default function InvestigationGraph({ data, layout = 'force', onSelect })
   const nodeCount = elements.nodes.length;
   const [labelsVisible, setLabelsVisible] = useState(() => nodeCount <= 80);
   const [layoutMode, setLayoutMode] = useState(layout === 'flow' ? 'flow' : 'force');
-  const [tall, setTall] = useState(() => nodeCount > 60);
+  const [tall, setTall] = useState(() => nodeCount > (layout === 'flow' ? 40 : 60));
   const [tooltip, setTooltip] = useState(null);
   const schemeVersion = useColorSchemeVersion();
 
@@ -664,6 +804,7 @@ export default function InvestigationGraph({ data, layout = 'force', onSelect })
   // they mirror, so there is no temporal-dead-zone access during render.
   const labelsRef = useRef(labelsVisible);
   const layoutRef = useRef(layoutMode);
+  const scaleRef = useRef(1);
   useEffect(() => { onSelectRef.current = onSelect; }, [onSelect]);
   useEffect(() => { labelsRef.current = labelsVisible; }, [labelsVisible]);
 
@@ -680,7 +821,7 @@ export default function InvestigationGraph({ data, layout = 'force', onSelect })
       const cy = cytoscape({
         container,
         elements: [...elements.nodes, ...elements.edges],
-        style: buildStylesheet(labelsRef.current, readPalette(container)),
+        style: buildStylesheet(labelsRef.current, readPalette(container), () => scaleRef.current),
         layout: { name: 'null' },
         minZoom: 0.1,
         maxZoom: 4,
@@ -719,6 +860,20 @@ export default function InvestigationGraph({ data, layout = 'force', onSelect })
         onSelectRef.current?.({ type, id: node.id() });
       });
       cy.on('pan zoom', () => setTooltip(null));
+      const resizeLabels = () => {
+        const scale = labelScale(cy.zoom());
+        if (Math.abs(scale - scaleRef.current) < 0.01) return;
+        scaleRef.current = scale;
+        cy.style().update();
+        // Cytoscape would go on using the label boxes of the old size until something else reads the style.
+        cy.elements().recalculateRenderedStyle(false);
+      };
+      let pending = 0;
+      cy.on('resizelabels', resizeLabels);
+      cy.on('zoom', () => {
+        cancelAnimationFrame(pending);
+        pending = requestAnimationFrame(() => { if (!cy.destroyed()) resizeLabels(); });
+      });
 
       applyLayout(cy, elements, layoutRef.current);
     };
@@ -745,7 +900,7 @@ export default function InvestigationGraph({ data, layout = 'force', onSelect })
   useEffect(() => {
     const cy = cyRef.current;
     if (!cy || !containerRef.current) return;
-    cy.style().fromJson(buildStylesheet(labelsVisible, readPalette(containerRef.current))).update();
+    cy.style().fromJson(buildStylesheet(labelsVisible, readPalette(containerRef.current), () => scaleRef.current)).update();
   }, [labelsVisible, schemeVersion]);
 
   // Re-run the layout when it is switched; the first layout is run by the init effect.
@@ -761,13 +916,12 @@ export default function InvestigationGraph({ data, layout = 'force', onSelect })
     if (!cy) return undefined;
     const id = requestAnimationFrame(() => {
       cy.resize();
-      if (layoutRef.current === 'flow') applyLayout(cy, elements, 'flow');
-      else cy.fit(undefined, 28);
+      applyLayout(cy, elements, layoutRef.current);
     });
     return () => cancelAnimationFrame(id);
   }, [tall, elements]);
 
-  const fit = useCallback(() => cyRef.current?.fit(undefined, 28), []);
+  const fit = useCallback(() => { if (cyRef.current) fitView(cyRef.current); }, []);
   const zoomBy = useCallback((factor) => {
     const cy = cyRef.current;
     if (!cy) return;
@@ -838,7 +992,7 @@ export default function InvestigationGraph({ data, layout = 'force', onSelect })
         </div>
         <span className="graph-meta">
           {summary}
-          {data?.limited && <strong className="graph-limited"> · cut at {nodeCount} nodes</strong>}
+          {data?.limited && <strong className="graph-limited"> (cut at {nodeCount} nodes)</strong>}
         </span>
       </div>
 
@@ -865,11 +1019,11 @@ export default function InvestigationGraph({ data, layout = 'force', onSelect })
         <li><span className="lg-shape lg-ip" />IP</li>
         {present.focus && <li><span className="lg-shape lg-focus" />Focus</li>}
         {present.seed && <li><span className="lg-shape lg-seed" />Seed</li>}
-        {present.service && <li title="Its entity deals with many counterparties (exchange, merchant, processor)"><span className="lg-shape lg-service" />Service-like wallet</li>}
-        {present.stopped && <li title="A service pools the funds of many users, so the trace is not followed through it"><span className="lg-shape lg-stopped" />Trace stops: service pools funds</li>}
+        {present.service && <li title="Its entity deals with many counterparties (exchange, merchant, processor)"><span className="lg-shape lg-service" />Service wallet</li>}
+        {present.stopped && <li title="A service pools the funds of many users, so the trace is not followed through it"><span className="lg-shape lg-stopped" />Trace stops at a service</li>}
         {present.relayNode && <li title="An IP that mostly passes on other parties’ transactions"><span className="lg-shape lg-relay" />Relay node</li>}
-        <li><span className="lg-arrow" aria-hidden="true">→</span>Value flow (labels in BTC)</li>
-        {present.observed && <li><span className="lg-line lg-dash" aria-hidden="true" />First seen from IP</li>}
+        <li><Icon name="arrow" size={18} />Flow of value (in BTC)</li>
+        {present.observed && <li><span className="lg-line lg-dash" aria-hidden="true" />Origin IP</li>}
         {present.relayed && <li><span className="lg-line lg-dots" aria-hidden="true" />Later relay</li>}
       </ul>
     </div>

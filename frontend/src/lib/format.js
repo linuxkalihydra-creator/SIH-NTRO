@@ -5,7 +5,7 @@ export const SIGNALS = ['anomaly', 'pattern', 'taint', 'network'];
 
 export const SIGNAL_LABELS = {
   anomaly: 'Anomaly',
-  pattern: 'Pattern',
+  pattern: 'Structure',
   taint: 'Taint',
   network: 'Network',
 };
@@ -22,17 +22,17 @@ export const patternLabel = (type) =>
 
 /** What a wallet does inside a pattern, in words. */
 export const ROLE_LABELS = {
-  chain_hop: 'chain hop',
-  chain_exit: 'holds the remainder',
-  peel_recipient: 'received a peel',
-  layering_source: 'source',
-  layering_intermediate: 'intermediate',
-  layering_sink: 'sink',
-  layering_change: 'kept a leftover',
-  layering_exit: 'received the reassembled funds',
-  pass_through: 'pass-through wallet',
-  pass_through_change: 'kept the dust',
-  pass_through_recipient: 'received the forward',
+  chain_hop: 'Passes the chain on',
+  chain_exit: 'Holds the remainder',
+  peel_recipient: 'Received a peel',
+  layering_source: 'Source',
+  layering_intermediate: 'Intermediate',
+  layering_sink: 'Where the branches reconverge',
+  layering_change: 'Kept a leftover',
+  layering_exit: 'Received the reassembled funds',
+  pass_through: 'Pass-through wallet',
+  pass_through_change: 'Kept the dust',
+  pass_through_recipient: 'Received the forward',
   coinjoin_input: 'CoinJoin input',
   coinjoin_output: 'CoinJoin output',
   coinjoin_change: 'CoinJoin change',
@@ -42,11 +42,13 @@ export const roleLabel = (role) => ROLE_LABELS[role] || String(role || '').repla
 
 /** How entities become one actor (the backend rule, said once so every view words it the same way). */
 export const ACTOR_RULE = 'Entities are joined into one actor when two of three clues agree: the same broadcast IP, a direct payment between them, deposits into the same service address.';
-export const ACTOR_RULE_SHORT = 'two of three clues agree: same broadcast IP, a direct payment, deposits into the same service address';
+
+/** What the confidence figure means, said the same way everywhere. */
+export const CONFIDENCE_HELP = 'How likely this lead is right. Of the leads that say 90%, about nine in ten were right on test captures the scoring had never seen.';
 
 /** Lead kinds the investigation panel can open, and how they are named in the UI. */
 export const LEAD_TYPES = ['wallet', 'transaction', 'actor', 'ip', 'pattern', 'community'];
-export const LEAD_LABELS = { wallet: 'Wallet', transaction: 'Transaction', actor: 'Actor', ip: 'IP', pattern: 'Pattern', community: 'Community' };
+export const LEAD_LABELS = { wallet: 'Wallet', transaction: 'Transaction', actor: 'Actor', ip: 'IP', pattern: 'Structure', community: 'Community' };
 
 /** Level from a 0-100 score, using the thresholds in docs/api.md. */
 export function levelFromScore(score) {
@@ -91,6 +93,18 @@ export function fmtScore(value) {
   return isNum(value) ? value.toFixed(1) : '—';
 }
 
+/** Values rounded to one decimal so that they still add up to `total` as it is shown (largest remainder method). */
+export function roundPoints(values, total) {
+  const parts = values.map((value) => (isNum(value) ? Math.max(0, value) * 10 : 0));
+  const shown = parts.map((part) => Math.floor(part + 1e-6));
+  const missing = Math.round(Number(total.toFixed(1)) * 10) - shown.reduce((sum, value) => sum + value, 0);
+  parts.map((part, index) => index)
+    .sort((a, b) => (shown[a] - parts[a]) - (shown[b] - parts[b]))
+    .slice(0, Math.max(0, missing))
+    .forEach((index) => { shown[index] += 1; });
+  return shown.map((value) => value / 10);
+}
+
 /** 0-1 → "93%" */
 export function fmtPct(value, digits = 0) {
   if (!isNum(value)) return '—';
@@ -130,12 +144,30 @@ export function fmtTime(value) {
 
 export const fmtDate = (value) => (value ? fmtTime(value).slice(0, 10) : '—');
 
-/** Seconds → "0.42 s" · "12.3 s" · "4 min 5 s" */
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/** "1 Jan 2024" (UTC) */
+export function fmtDay(value) {
+  const date = new Date(value);
+  if (!value || Number.isNaN(date.getTime())) return '—';
+  return `${date.getUTCDate()} ${MONTHS[date.getUTCMonth()]} ${date.getUTCFullYear()}`;
+}
+
+/** Seconds as "0.4 s", "12.3 s", "10 s" or "4 min 5 s". */
 export function fmtSeconds(value) {
   if (!isNum(value)) return '—';
-  if (value < 10) return `${value.toFixed(2)} s`;
-  if (value < 90) return `${value.toFixed(1)} s`;
+  if (value < 90) return `${value > 0 && value < 0.1 ? 'under 0.1' : fmtNum(value, 1)} s`;
   return `${Math.floor(value / 60)} min ${Math.round(value % 60)} s`;
+}
+
+/** A duration given in minutes, in the unit a reader would choose: "45 min", "3.2 h", "2.1 days". */
+export function fmtMinutes(minutes) {
+  const value = Number(minutes);
+  if (!Number.isFinite(value)) return '—';
+  if (value < 1) return 'under 1 min';
+  if (value < 90) return `${Math.round(value)} min`;
+  if (value < 48 * 60) return `${fmtNum(value / 60, 1)} h`;
+  return `${fmtNum(value / 1440, 1)} days`;
 }
 
 export function fmtBytes(value) {
@@ -209,3 +241,8 @@ export function sumValues(obj) {
 
 /** "3 wallets" / "1 wallet" / "2 entities" (pass the plural when it is not just an added s). */
 export const plural = (count, noun, many = `${noun}s`) => `${fmtInt(count)} ${count === 1 ? noun : many}`;
+
+/** Origins (`{transactions, flagged}`) that count something by `measure`, largest first. */
+export const rankBy = (rows, measure) => asArray(rows)
+  .filter((row) => row && Number(row[measure]) > 0)
+  .sort((a, b) => b[measure] - a[measure] || b.transactions - a.transactions);

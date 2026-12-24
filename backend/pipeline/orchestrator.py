@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
-import csv
 import json
 import logging
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from backend.enrichment.geoip import describe_databases
 from backend.enrichment.service import enrich_dataset
 from backend.graph.neo4j_client import Neo4jClient, Neo4jUnavailableError
 from backend.ingestion.readers import is_supported
-from backend.ingestion.service import load_dataset
+from backend.ingestion.service import explain_unusable, file_sha256, load_dataset
+from backend.pipeline.exports import safe_name, write_csv
 from backend.pipeline.config import DEFAULT_CONTAMINATION, DEFAULT_OUTPUT_DIR, DEFAULT_RANDOM_STATE
 from backend.pipeline.investigation import Investigation
 from backend.pipeline.models import AnalysisResult
+from backend.pipeline.report import case_report
 
 logger = logging.getLogger(__name__)
 Progress = Callable[[str, float], None]
@@ -29,7 +32,7 @@ class AnalysisOrchestrator:
                  geoip_db_path: str | Path | None = None, asn_db_path: str | Path | None = None) -> None:
         self.contamination = contamination
         self.random_state = random_state
-        # None resolves to $GEOIP_COUNTRY_DB / $GEOIP_ASN_DB, then data/geoip/*.mmdb.
+        # None resolves to $GEOIP_COUNTRY_DB / $GEOIP_ASN_DB, then data/geoip (a downloaded or the bundled database).
         self.geoip_db_path = geoip_db_path
         self.asn_db_path = asn_db_path
 
@@ -59,6 +62,9 @@ class AnalysisOrchestrator:
             return False, "Neo4j connected but persistence did not write any graph records"
         except Neo4jUnavailableError:
             return False, "Neo4j is not reachable, so the graph was not written to it (optional; everything else is unaffected)"
+        except Exception as exc:  # it answered, but then ran out of memory or disk, refused the write, or went away
+            logger.warning("Writing the graph of %s to Neo4j failed: %s", dataset_id, exc)
+            return False, f"Neo4j stopped with an error, so its graph is missing or incomplete (optional; everything else is unaffected): {exc}"
         finally:
             client.close()
 
@@ -87,14 +93,14 @@ class AnalysisOrchestrator:
         for kind in EXPORT_KINDS:  # the same ranked leads as spreadsheets
             header, rows = investigation.export_rows(kind)
             with (output_dir / f"leads_{kind}.csv").open("w", newline="", encoding="utf-8") as handle:
-                writer = csv.writer(handle)
-                writer.writerow(header)
-                writer.writerows(rows)
+                write_csv(handle, header, rows)
+        about = {"filename": (result.ingestion_statistics.get("source") or {}).get("name"), "analyzed_at": datetime.now(timezone.utc).isoformat()}
+        (output_dir / "case_report.html").write_text(case_report(investigation, about), encoding="utf-8")
         reports = output_dir / "reports"
         reports.mkdir(exist_ok=True)
         for alert in investigation.wallet_alerts(40):
             if not alert["is_seed"] and alert["risk_score"] >= 60:
-                (reports / f"wallet_{alert['rank']:04d}_{alert['wallet_id'][:16]}.md").write_text(investigation.report_markdown("wallet", alert["wallet_id"]), encoding="utf-8")
+                (reports / f"wallet_{alert['rank']:04d}_{safe_name(alert['wallet_id'], 16)}.md").write_text(investigation.report_markdown("wallet", alert["wallet_id"]), encoding="utf-8")
         for alert in investigation.ip_alerts(10):
             if alert["risk_score"] >= 60:
                 (reports / f"ip_{alert['rank']:04d}_{alert['ip'].replace(':', '-')}.md").write_text(investigation.report_markdown("ip", alert["ip"]), encoding="utf-8")
@@ -114,15 +120,17 @@ class AnalysisOrchestrator:
         if not file_path.exists():
             raise FileNotFoundError(f"Dataset not found: {file_path}")
         if not is_supported(file_path):
-            raise ValueError(f"Unsupported dataset format for path: {file_path}")
+            raise ValueError(f"The format of {file_path.name} is not supported. Use CSV, TSV, JSON, JSON Lines or XML, plain or gzip-compressed.")
 
         logger.info("[1/5] Loading and validating %s", file_path)
         report("Reading and validating the dataset", 0.02)
         mark = time.perf_counter()
         records, ingestion_summary = load_dataset(file_path, include_summary=True)
+        # Which file exactly was analysed: goes into the case report.
+        ingestion_summary["source"] = {"name": file_path.name, "size_bytes": file_path.stat().st_size, "sha256": file_sha256(file_path)}
         stages["ingest"] = time.perf_counter() - mark
         if not records:
-            raise ValueError(f"No valid records in dataset: {file_path}")
+            raise ValueError(explain_unusable(ingestion_summary))
 
         logger.info("[2/5] Enriching %d transactions with offline GeoIP/ASN", len(records))
         report("Resolving IPs with the offline GeoIP database", 0.1)
@@ -136,7 +144,7 @@ class AnalysisOrchestrator:
             enriched, seeds=seed_wallets or [],
             contamination=contamination if contamination is not None else self.contamination,
             random_state=random_state if random_state is not None else self.random_state,
-            ip_info=ip_info, ingestion=ingestion_summary,
+            ip_info=ip_info, ingestion=ingestion_summary, geoip=describe_databases(self.geoip_db_path, self.asn_db_path),
             progress=(lambda label, fraction: report(label, 0.12 + 0.73 * fraction)) if progress is not None else None,
         )
         stages["analyse"] = time.perf_counter() - mark
@@ -172,10 +180,12 @@ class AnalysisOrchestrator:
         mark = time.perf_counter()
         self._write_outputs(Path(result.output_dir), result)
         result.stage_seconds["outputs"] = round(time.perf_counter() - mark, 2)
+        result.processing_duration = time.perf_counter() - start  # the exports carry the time without themselves
+        investigation.overview["processing_seconds"] = round(result.processing_duration, 2)
         stats = investigation.overview["stats"]
         logger.info("Transactions: %s | Wallets: %s | Entities: %s | Actors: %s | Patterns: %s | HIGH+ wallets: %s | %.1fs",
                     stats["transactions"], stats["wallets"], stats["entities"], stats["actors"], investigation.overview["patterns"],
-                    investigation.overview["risk_distribution"]["CRITICAL"] + investigation.overview["risk_distribution"]["HIGH"], duration)
+                    investigation.overview["risk_distribution"]["CRITICAL"] + investigation.overview["risk_distribution"]["HIGH"], result.processing_duration)
         report("Done", 1.0)
         return result
 

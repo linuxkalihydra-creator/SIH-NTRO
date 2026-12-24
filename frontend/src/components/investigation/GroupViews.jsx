@@ -1,19 +1,21 @@
-/** Pattern and community views. Neither has a detail endpoint, so the object comes
- * from the selection (clicked row) or is looked up in the corresponding list. */
+/** Structure and community views. Neither has a detail endpoint, so the object is looked up in the
+ * list of its kind, or taken from the selection (the row that was clicked). */
 
+import { useState } from 'react';
 import { getClusters, getPatterns } from '../../api/client.js';
 import useApi from '../../lib/useApi.js';
 import {
   asArray,
   fmtBtc,
   fmtInt,
-  fmtNum,
+  fmtMinutes,
   fmtPct,
   fmtScore,
   fmtTime,
   isNum,
   levelFromScore,
   patternLabel,
+  plural,
   roleLabel,
 } from '../../lib/format.js';
 import { ApiState, EntityLink, RiskBadge, StatusBox } from '../common.jsx';
@@ -39,17 +41,39 @@ function IdList({ ids, type, onSelect, empty }) {
   );
 }
 
-function formatDetail(value) {
-  if (value === null || value === undefined) return '—';
-  if (isNum(value)) return fmtNum(value, 4);
-  if (typeof value === 'boolean') return value ? 'yes' : 'no';
-  if (Array.isArray(value)) {
-    if (!value.length) return '—';
-    const shown = value.slice(0, 6).map((v) => (typeof v === 'object' ? JSON.stringify(v) : isNum(v) ? fmtNum(v, 4) : String(v))).join(', ');
-    return value.length > 6 ? `${shown}, … (${value.length})` : shown;
-  }
-  if (typeof value === 'object') return JSON.stringify(value);
-  return String(value);
+/** What a detector measured, in the words of the interface: key -> [name, how to show the value, what it means]. */
+const DETAILS = {
+  hops: ['Hops', fmtInt],
+  start_value: ['Enters the chain', fmtBtc],
+  peeled_value: ['Peeled off on the way', fmtBtc],
+  end_value: ['Left at the end', fmtBtc],
+  recipients: ['Recipients of the peels', fmtInt],
+  median_gap_minutes: ['Median time per hop', fmtMinutes],
+  branches: ['Branches', fmtInt],
+  converged_branches: ['Branches that reconverge', fmtInt],
+  value_reaching_sink: ['Value that arrives there', fmtPct],
+  duration_hours: ['Start to end', (hours) => fmtMinutes(hours * 60)],
+  events: ['Payments forwarded', fmtInt],
+  receipts: ['Payments received', fmtInt],
+  median_minutes: ['Median time held', fmtMinutes],
+  median_forward_ratio: ['Share passed on', fmtPct],
+  collector_feeders: ['Addresses that forward there', fmtInt],
+  inputs: ['Inputs', fmtInt],
+  outputs: ['Outputs', fmtInt],
+  equal_outputs: ['Outputs of equal size', fmtInt],
+  denomination: ['Size of each', fmtBtc],
+  equal_value_share: ['Their share of the value', fmtPct, 'Value in the equal outputs, out of everything the transaction pays'],
+};
+const DETAIL_WALLETS = { sink: 'Branches reconverge on', collector: 'Forwards to' };
+
+function structureDetails(details, onSelect) {
+  const measured = Object.keys(DETAILS)
+    .filter((key) => isNum(details[key]))
+    .map((key) => [DETAILS[key][0], DETAILS[key][1](details[key]), DETAILS[key][2]]);
+  const wallets = Object.keys(DETAIL_WALLETS)
+    .filter((key) => details[key])
+    .map((key) => [DETAIL_WALLETS[key], <EntityLink key={key} type="wallet" id={details[key]} onSelect={onSelect} copy={false} />]);
+  return [...measured, ...wallets];
 }
 
 function Resolving({ state, what }) {
@@ -58,7 +82,7 @@ function Resolving({ state, what }) {
   if (state.needFetch && state.list.status === 'success') {
     return (
       <StatusBox kind="empty" title={`${what} not found`}>
-        It is not part of the current analysis. Patterns and communities are renumbered when a dataset is analysed again.
+        It is not part of the current analysis. More traffic, or other seeds, can change what is found.
       </StatusBox>
     );
   }
@@ -93,7 +117,7 @@ function PatternWallets({ pattern, onSelect, seedSet }) {
           render: (r) => (
             <span className="id-cell">
               <EntityLink type="wallet" id={r.wallet} onSelect={onSelect} head={12} tail={8} />
-              {seedSet?.has(r.wallet) && <span className="seed-tag">SEED</span>}
+              {seedSet?.has(r.wallet) && <span className="seed-tag">seed</span>}
             </span>
           ),
         },
@@ -117,8 +141,7 @@ export function PatternView({ datasetId, selection, refresh, onSelect, patternsL
     (p) => String(p?.pattern_id) === String(selection.id),
   );
   const p = state.found;
-  if (!p) return <Resolving state={state} what="Pattern" />;
-  const details = p.details && typeof p.details === 'object' ? Object.entries(p.details) : [];
+  if (!p) return <Resolving state={state} what="Structure" />;
 
   return (
     <>
@@ -127,9 +150,9 @@ export function PatternView({ datasetId, selection, refresh, onSelect, patternsL
         id={String(p.pattern_id)}
         chips={(
           <>
-            <span className="chip chip-small" title="How closely the structure matches the textbook shape (0–100%)">strength {fmtPct(p.strength)}</span>
+            <span className="chip chip-small" title="How closely the structure matches the textbook shape, and how fast it moved">Strength {fmtPct(p.strength)}</span>
             {isNum(p.total_value) && <span className="chip chip-small chip-muted">{fmtBtc(p.total_value)} moved</span>}
-            {p.start_time && <span className="chip chip-small chip-muted">{fmtTime(p.start_time)} → {fmtTime(p.end_time)} UTC</span>}
+            {p.start_time && <span className="chip chip-small chip-muted">{fmtTime(p.start_time)} to {fmtTime(p.end_time)} UTC</span>}
           </>
         )}
       >
@@ -140,7 +163,7 @@ export function PatternView({ datasetId, selection, refresh, onSelect, patternsL
           items={[
             ['Wallets', fmtInt(asArray(p.wallets).length)],
             ['Transactions', fmtInt(asArray(p.transactions).length)],
-            ...details.map(([k, v]) => [k.replace(/_/g, ' '), formatDetail(v)]),
+            ...structureDetails(p.details || {}, onSelect),
           ]}
         />
       </Section>
@@ -158,6 +181,8 @@ export function PatternView({ datasetId, selection, refresh, onSelect, patternsL
 }
 
 export function CommunityView({ datasetId, selection, refresh, onSelect, communitiesLead, seedSet, view, onViewChange }) {
+  // Communities are numbered afresh by every analysis, so the one that was opened is followed by its riskiest wallet.
+  const [anchor, setAnchor] = useState(selection.data?.top_wallets?.[0]?.wallet_id ?? null);
   const state = useResolved(
     selection,
     communitiesLead,
@@ -165,9 +190,10 @@ export function CommunityView({ datasetId, selection, refresh, onSelect, communi
     datasetId,
     refresh,
     'clusters',
-    (c) => String(c?.cluster_id) === String(selection.id),
+    (c) => (anchor ? asArray(c?.top_wallets).some((w) => w.wallet_id === anchor) : String(c?.cluster_id) === String(selection.id)),
   );
   const c = state.found;
+  if (c && !anchor && asArray(c.top_wallets).length) setAnchor(c.top_wallets[0].wallet_id);
   if (!c) return <Resolving state={state} what="Community" />;
   const topWallets = asArray(c.top_wallets);
   const patternCounts = Object.entries(c.pattern_counts || {}).sort((a, b) => b[1] - a[1]);
@@ -177,21 +203,21 @@ export function CommunityView({ datasetId, selection, refresh, onSelect, communi
     <>
       <Header
         kind="Community"
-        id={c.label ? `${c.label}` : `Community ${c.cluster_id}`}
+        name={c.label || `Community ${c.cluster_id}`}
         score={c.max_risk}
         level={levelFromScore(c.max_risk)}
         chips={(
           <>
-            <span className="chip chip-small chip-muted">highest wallet risk</span>
-            <span className="chip chip-small">average risk {fmtScore(c.avg_risk)}</span>
+            <span className="chip chip-small chip-muted">Highest wallet risk</span>
+            <span className="chip chip-small">Average risk {fmtScore(c.avg_risk)}</span>
             {c.flagged_count > 0 && <span className="chip chip-small chip-bad">{fmtInt(c.flagged_count)} HIGH or CRITICAL</span>}
           </>
         )}
       >
         <p className="muted small">
           {unassigned
-            ? 'Entities the density clustering could not assign to any community: they trade too little, or too evenly, with everyone.'
-            : 'Entities that trade with each other more than with the rest of the network, found by clustering embeddings of the payment graph.'}
+            ? 'Services, entities that deal with nobody but services, and entities that fit no community.'
+            : 'Entities that deal with each other more than with the rest of the network, found by clustering graph embeddings of the payments between them. Risk plays no part in it, so a community full of flagged wallets supports the leads independently. Services and CoinJoins are left out, because they connect everybody.'}
         </p>
       </Header>
       <Section title="Community profile">
@@ -213,35 +239,36 @@ export function CommunityView({ datasetId, selection, refresh, onSelect, communi
           {
             id: 'wallets',
             label: 'Riskiest wallets',
-            count: topWallets.length,
             render: () => (topWallets.length ? (
-              <DataTable
-                caption="Riskiest wallets in this community"
-                initialSort={{ key: 'risk', dir: 'desc' }}
-                columns={[
-                  {
-                    key: 'wallet',
-                    label: 'Wallet',
-                    sort: (w) => w.wallet_id,
-                    render: (w) => (
-                      <span className="id-cell">
-                        <EntityLink type="wallet" id={w.wallet_id} level={w.risk_level} onSelect={onSelect} head={12} tail={8} />
-                        {seedSet?.has(String(w.wallet_id)) && <span className="seed-tag">SEED</span>}
-                      </span>
-                    ),
-                  },
-                  { key: 'risk', label: 'Risk', sort: (w) => w.risk_score, render: (w) => <RiskBadge score={w.risk_score} level={w.risk_level} compact /> },
-                ]}
-                rows={topWallets}
-                rowKey={(w) => String(w.wallet_id)}
-                onRowClick={(w) => onSelect({ type: 'wallet', id: String(w.wallet_id) })}
-              />
+              <>
+                <DataTable
+                  caption="Riskiest wallets in this community"
+                  initialSort={{ key: 'risk', dir: 'desc' }}
+                  columns={[
+                    {
+                      key: 'wallet',
+                      label: 'Wallet',
+                      sort: (w) => w.wallet_id,
+                      render: (w) => (
+                        <span className="id-cell">
+                          <EntityLink type="wallet" id={w.wallet_id} level={w.risk_level} onSelect={onSelect} head={12} tail={8} />
+                          {seedSet?.has(String(w.wallet_id)) && <span className="seed-tag">seed</span>}
+                        </span>
+                      ),
+                    },
+                    { key: 'risk', label: 'Risk', sort: (w) => w.risk_score, render: (w) => <RiskBadge score={w.risk_score} level={w.risk_level} compact /> },
+                  ]}
+                  rows={topWallets}
+                  rowKey={(w) => String(w.wallet_id)}
+                  onRowClick={(w) => onSelect({ type: 'wallet', id: String(w.wallet_id) })}
+                />
+                {c.wallet_count > topWallets.length && <p className="muted small">The {fmtInt(topWallets.length)} riskiest of {plural(c.wallet_count, 'wallet')}.</p>}
+              </>
             ) : <p className="muted small">No wallets are listed for this community.</p>),
           },
           {
             id: 'patterns',
             label: 'Structures',
-            count: patternCounts.reduce((acc, [, n]) => acc + (Number(n) || 0), 0),
             render: () => (patternCounts.length ? (
               <>
                 <p className="muted small">Wallets of this community inside each kind of detected structure.</p>

@@ -10,7 +10,7 @@ from backend.ingestion.json_parser import parse_json
 from backend.ingestion.normalizer import normalize_record, normalize_records, normalize_row
 from backend.ingestion.readers import detect_format, read_json, read_rows, read_xml
 from backend.ingestion.schema import address_type, map_columns, parse_list, parse_timestamp, split_endpoint
-from backend.ingestion.service import build_dataset, load_dataset
+from backend.ingestion.service import build_dataset, explain_unusable, load_dataset
 from backend.ingestion.validator import record_warnings, summarize_records, validate_record
 from backend.ingestion.xml_parser import parse_xml
 
@@ -251,3 +251,37 @@ def test_csv_delimiters_and_format_detection(tmp_path):
         detect_format("x.txt")
     with pytest.raises(FileNotFoundError):
         load_dataset(tmp_path / "missing.csv")
+
+
+def test_hostile_files_are_refused_quickly(tmp_path, monkeypatch):
+    """Captures come from outside: entity tricks in XML and decompression bombs must not hang or read other files."""
+    laughs = "".join(f'<!ENTITY {chr(98 + step)} "{("&" + chr(97 + step) + ";") * 10}">' for step in range(9))
+    (tmp_path / "laughs.xml").write_text(f'<?xml version="1.0"?><!DOCTYPE l [<!ENTITY a "aaaaaaaaaa">{laughs}]><transactions><transaction><txid>&j;</txid></transaction></transactions>')
+    (tmp_path / "secret.txt").write_text("do-not-read")
+    (tmp_path / "external.xml").write_text(f'<?xml version="1.0"?><!DOCTYPE l [<!ENTITY x SYSTEM "file://{tmp_path}/secret.txt">]><transactions><transaction><txid>&x;</txid></transaction></transactions>')
+    for name in ("laughs.xml", "external.xml"):
+        with pytest.raises(ValueError, match="Invalid XML"):
+            list(read_rows(tmp_path / name))
+    monkeypatch.setattr("backend.ingestion.readers.EXPANSION_FLOOR", 1 << 20)
+    with gzip.open(tmp_path / "bomb.csv.gz", "wb") as handle:
+        handle.write(b"txid,timestamp\n" + (b"a" * 60 + b",1\n") * 100_000)
+    with pytest.raises(ValueError, match="unpacks to more than"):
+        list(read_rows(tmp_path / "bomb.csv.gz"))
+
+
+def test_an_unusable_file_is_explained(tmp_path):
+    def explain(text):
+        path = tmp_path / "capture.csv"
+        path.write_text(text, encoding="utf-8")
+        records, summary = load_dataset(path, include_summary=True)
+        assert records == []
+        return explain_unusable(summary)
+
+    assert explain("name,colour\nfoo,red\nbar,blue\n") == (
+        "None of its 2 rows could be used: no column was recognised as the transaction id, the time or the wallet addresses. "
+        "Columns that mean nothing to this program: name, colour.")
+    assert explain("time,hash,vin\n2024-01-01T00:00:00Z,,\nyesterday,ab,a1\n") == (
+        "None of its 2 rows could be used: no transaction id (1), no input or output addresses (1), timestamp could not be parsed (1).")
+    assert explain("time,hash\n2024-01-01T00:00:00Z,ab\n") == (
+        "Its only row could not be used: no column was recognised as the wallet addresses.")
+    assert explain("time,hash,vin\n") == "The file holds no rows."

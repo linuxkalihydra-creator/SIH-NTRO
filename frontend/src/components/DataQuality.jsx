@@ -1,7 +1,9 @@
 /** What ingestion did with the uploaded rows: kept, repaired, rejected, and how columns were understood. */
 
-import { Collapsible, Stat } from './common.jsx';
-import { asArray, fmtInt, fmtPct, fmtTime, isNum } from '../lib/format.js';
+import { Collapsible, CopyButton, Stat } from './common.jsx';
+import { asArray, fmtBytes, fmtDay, fmtInt, fmtPct, fmtTime, isNum } from '../lib/format.js';
+
+const GEO_SOURCES = { dbip: 'DB-IP', geolite2: 'GeoLite2', dataset: 'the file itself', unresolved: 'not located' };
 
 function CountTable({ caption, entries, nameHeader, countHeader, total }) {
   return (
@@ -29,6 +31,49 @@ function CountTable({ caption, entries, nameHeader, countHeader, total }) {
   );
 }
 
+/** What has to be known to repeat this analysis: the exact file, the version of the software, its settings and the location database. */
+function Provenance({ overview, source }) {
+  const made = overview.provenance || {};
+  const files = source?.files ? asArray(source.files).filter((file) => file.sha256) : [];
+  const editions = [made.geoip?.country, made.geoip?.asn].filter(Boolean);
+  return (
+    <section>
+      <h3 className="section-subhead">Repeating this analysis</h3>
+      <dl className="provenance">
+        {source?.sha256 && (
+          <div>
+            <dt>File analysed</dt>
+            <dd>
+              {overview.filename || source.name}{isNum(source.size_bytes) ? ` (${fmtBytes(source.size_bytes)})` : ''}
+              <span className="hash">SHA-256 <code>{source.sha256}</code><CopyButton text={source.sha256} label="Copy the SHA-256" /></span>
+            </dd>
+          </div>
+        )}
+        {files.length > 0 && (
+          <div>
+            <dt>Files received</dt>
+            <dd>
+              {files.slice(-5).map((file) => (
+                <span key={`${file.name}-${file.at}`} className="hash">{file.name} <code>{file.sha256}</code></span>
+              ))}
+              {files.length > 5 && <span className="muted">and {fmtInt(files.length - 5)} earlier ones (all are in the case report)</span>}
+            </dd>
+          </div>
+        )}
+        <div><dt>Software</dt><dd>version {made.version || 'not recorded'}</dd></div>
+        {isNum(made.contamination) && (
+          <div><dt>Settings</dt><dd>the {fmtPct(made.contamination)} most unusual count as flagged by a detector; random seed {made.random_state}</dd></div>
+        )}
+        <div>
+          <dt>IP locations</dt>
+          <dd>{editions.length ? editions.map((item) => `${item.name}${item.built ? `, ${fmtDay(item.built)}` : ''}`).join('; ') : 'only what the file itself says'}</dd>
+        </div>
+      </dl>
+      <p className="muted small">The same file, version and settings give the same leads and scores.</p>
+    </section>
+  );
+}
+
 export default function DataQuality({ overview, open, onToggle }) {
   const report = overview.ingestion && typeof overview.ingestion === 'object' ? overview.ingestion : {};
   const stored = Object.keys(report).length > 0;
@@ -52,19 +97,19 @@ export default function DataQuality({ overview, open, onToggle }) {
       `${fmtInt(kept)} transactions from ${fmtInt(rows)} rows`,
       `${fmtInt(report.invalid_records || 0)} rejected`,
       noted ? `${fmtInt(noted)} repaired or noted` : 'nothing to repair',
-    ].join(' · ')
+    ].join(', ')
     : 'no ingestion report stored';
 
   return (
     <Collapsible id="quality" title="Data quality" hint={hint} open={open} onToggle={onToggle}>
       {!stored ? (
         <p className="muted small">
-          This analysis was stored without an ingestion report. Run <strong>Analyze</strong> again to see how the rows were read, repaired and rejected.
+          This analysis was stored without an ingestion report. Analyse the dataset again to see how the rows were read, repaired and rejected.
         </p>
       ) : (
         <>
           <div className="stat-row">
-            <Stat label="Rows read" value={fmtInt(rows)} sub={report.format ? `format: ${report.format}` : null} />
+            <Stat label="Rows read" value={fmtInt(rows)} sub={report.format ? `read as ${String(report.format).toUpperCase()}` : null} />
             <Stat label="Transactions kept" value={fmtInt(kept)} sub="one per distinct txid" />
             <Stat
               label="Network sightings"
@@ -91,17 +136,19 @@ export default function DataQuality({ overview, open, onToggle }) {
             <div><dt>Amounts read as</dt><dd>{report.amount_unit || '—'}</dd></div>
             <div>
               <dt>Period covered (UTC)</dt>
-              <dd>{range.length === 2 ? `${fmtTime(range[0])} → ${fmtTime(range[1])}` : '—'}</dd>
+              <dd>{range.length === 2 ? `${fmtTime(range[0])} to ${fmtTime(range[1])}` : '—'}</dd>
             </div>
             <div>
               <dt>Country and network from</dt>
               <dd>
                 {geo.length
-                  ? geo.map(([source, count]) => `${source} ${geoTotal ? fmtPct(count / geoTotal) : ''}`.trim()).join(' · ')
+                  ? geo.map(([source, count]) => `${GEO_SOURCES[source] || source} ${geoTotal ? fmtPct(count / geoTotal) : ''}`.trim()).join(', ')
                   : '—'}
               </dd>
             </div>
           </dl>
+
+          <Provenance overview={overview} source={report.source} />
 
           <div className="quality-grid">
             <section>

@@ -2,10 +2,10 @@
 
 **Offline, AI-powered monitoring and analysis of Bitcoin transaction traffic.**
 The platform reads a bulk capture of transaction and network metadata (CSV,
-JSON or XML), ties the network layer (IP, port, timing) to the blockchain layer
-(wallet, TXID, amount), and returns a ranked list of leads for wallets,
-transactions, actors and IPs. Every lead comes with a risk score, a confidence
-and the evidence behind it, on one link-analysis dashboard.
+JSON or XML), connects the network layer (IP, port, timing) with the blockchain
+layer (wallet, TXID, amount), and returns a ranked list of leads. Every lead has
+a risk score, a confidence and the evidence behind it. It can also watch traffic
+as it arrives and raise an alert for every new lead.
 
 Built for Smart India Hackathon problem statement 26146, *AI-Powered Monitoring
 & Analysis of Bitcoin Transaction Traffic* (National Technical Research
@@ -16,12 +16,17 @@ git clone https://github.com/linuxkalihydra-creator/SIH-NTRO.git && cd SIH-NTRO
 bash run.sh --demo          # then open http://127.0.0.1:8000
 ```
 
+![The dashboard with the findings, the ranked leads and the reasons for one of them](docs/images/dashboard.png)
+
 | Document | What it covers |
 |---|---|
 | This README | What was built, setup, use, results |
-| [`docs/technical-writeup.md`](docs/technical-writeup.md) | The technical write-up: approach, model choice, explainability, evaluation, limitations |
+| [`docs/requirements.md`](docs/requirements.md) | Every requirement of the statement, where it is met, how to check it |
+| [`docs/technical-writeup.md`](docs/technical-writeup.md) | The short technical write-up: approach, model choice, explainability, results, limits |
+| [`docs/demo.md`](docs/demo.md) | A demonstration in eight minutes, and answers to likely questions |
+| [`docs/methods.md`](docs/methods.md) | Annex to the write-up: formulas, thresholds, measurements, references |
 | [`docs/pipeline.md`](docs/pipeline.md) | Stages, commands, output files, settings, run time |
-| [`docs/dataset.md`](docs/dataset.md) | Input fields and formats, the synthetic capture |
+| [`docs/dataset.md`](docs/dataset.md) | Input fields and formats, the synthetic captures |
 | [`docs/api.md`](docs/api.md) | HTTP API |
 | [`docs/neo4j.md`](docs/neo4j.md) | Graph schema and example Cypher queries |
 
@@ -29,40 +34,33 @@ bash run.sh --demo          # then open http://127.0.0.1:8000
 
 | Challenge objective | How it is met |
 |---|---|
-| Ingest and parse a bulk metadata dataset | Streaming CSV, JSON and XML readers (optionally gzip). Column names, list encodings, timestamps and amount units are recognised automatically. Several sightings of one transaction are merged. Rejected and repaired rows are counted by reason and shown in a data-quality report |
-| Build an entity/transaction graph linking IPs, wallets and transactions | A flow graph of wallets, transactions and IPs, grouped into entities and actors. Served to the dashboard from the stored analysis, and written to Neo4j when it is available |
-| Implement an AI/ML detection use case with a working model, not just rules | All four suggested focus areas, fused into one score (table below) |
-| Ranked, explainable alert list with a confidence score | Ranked wallet, transaction, actor and IP leads. Each score splits exactly into points per signal, each point has a reason tied to evidence, and the confidence reflects how many independent signals agree |
-| Dashboard or link-analysis visualisation | One page: leads, "why flagged", an interactive link graph that can follow the money forward or backward, evidence tabs, activity and origin charts |
+| Ingest and parse a bulk metadata dataset | Streaming CSV, JSON and XML readers, also for gzip. Column names, list encodings, timestamps and amount units are recognised. Rejected and repaired rows are counted by reason and shown |
+| Build an entity/transaction graph linking IPs, wallets and transactions | A flow graph of wallets, transactions and IPs, grouped into owners (*entities*) and operations (*actors*). Neo4j is supported and optional |
+| Implement an AI/ML detection use case with a working model, not just rules | All four suggested focus areas, combined into one score (table below) |
+| Ranked, explainable alert list with a confidence score | Ranked wallets, transactions, actors and IPs. Each score splits exactly into points per signal, each point has a reason tied to evidence, and the confidence is the calibrated probability that the lead is right |
+| Dashboard or link-analysis visualisation | One page with both, which can follow the money forward and backward |
 
 | Focus area | What was built |
 |---|---|
-| Entity clustering (common-input ownership + graph embeddings) | Common-input ownership with CoinJoins excluded, three change-address rules and laundering-structure continuity give **entities**. Entities operated together are joined into **actors**. DeepWalk embeddings and HDBSCAN give **communities** |
-| Anomaly detection | An ensemble of Isolation Forest, an autoencoder and ECOD, fitted on actor behaviour and on transactions, with per-feature attributions |
-| Peeling-chain / mixing detection | Detectors for peeling chains, CoinJoins, fan-out/fan-in layering and rapid pass-through wallets, each with wallet roles and a strength |
-| Risk scoring by propagation from seed wallets | Value-weighted taint from seeds, proceeds of detected structures (needs no seed), upstream exposure, and association through shared IPs |
+| Entity clustering (common-input ownership + graph embeddings) | Common-input ownership with CoinJoins removed, change-address rules and continuity inside laundering structures. DeepWalk embeddings suggest further wallets of the same owner and, with HDBSCAN, draw communities |
+| Anomaly detection | An ensemble of Isolation Forest, an autoencoder neural network and ECOD on the behaviour of actors and on transactions, with the features behind each result |
+| Peeling-chain and mixing detection | Detectors for peeling chains, CoinJoins, fan-out/fan-in layering and rapid pass-through wallets |
+| Risk scoring by propagation from seed wallets | Value-weighted taint from the seeds, and from detected structures, so it also works without any seed |
 
-| Expected deliverable | Where |
-|---|---|
-| Workable, complete offline solution for Linux | `bash run.sh`; verified on Kali Linux. [Section 3](#3-going-offline) covers air-gapped machines |
-| Working prototype: ingestion, correlation, AI/ML model | `backend/`, `scripts/`, 144 automated tests |
-| Short technical write-up | [`docs/technical-writeup.md`](docs/technical-writeup.md) |
-| Dashboard showing flagged entities and the evidence for each flag | `frontend/`, served by the same process at `/` |
-
-**Dataset requirements.** The minimum fields of the problem statement are all
-that a file needs. `geo_country` and `asn` come from an open, downloadable
-GeoIP database (DB-IP Lite, or MaxMind GeoLite2) that is read locally. No real
-seized data is used: `scripts/generate_dataset.py` simulates the capture.
+Beyond the statement: **live monitoring** of a folder or a replayed capture, and
+a printable **case report**.
 
 ## 2. Setup
 
 ### Requirements
 
-- Linux (verified on Kali with Python 3.12 and 3.13; any recent Debian or Ubuntu works).
-- Python 3.12 or newer, and one of: [`uv`](https://docs.astral.sh/uv/), or the
+- Linux on an x86-64 machine, with 2 GB of memory and 1 GB of free disk space.
+  This version was tested on Ubuntu 24.04, an earlier one on Kali.
+- Python 3.12 or newer, and either [`uv`](https://docs.astral.sh/uv/) or the
   `venv` module (`sudo apt install python3-venv`).
-- Nothing else. The built dashboard is part of the repository, so Node.js is
-  needed only to change the dashboard. Neo4j and GeoIP databases are optional.
+
+Nothing else. The built dashboard and the GeoIP databases are part of the
+project. Node.js is needed only to change the dashboard. Neo4j is optional.
 
 ### Start
 
@@ -86,17 +84,13 @@ stored. `HOST=0.0.0.0 PORT=9000 bash run.sh` changes the address. The service
 has no login, so keep it on `127.0.0.1` unless it sits behind a proxy that
 authenticates.
 
-### Optional: GeoIP databases (the only online step)
+### GeoIP
 
-```bash
-uv run python scripts/download_geoip.py     # about 18 MB into data/geoip/
-```
-
-This fetches the free DB-IP Lite country and ASN databases (CC BY 4.0, no
-account). To use MaxMind GeoLite2 instead, place `GeoLite2-Country.mmdb` and
-`GeoLite2-ASN.mmdb` in `data/geoip/`. Lookups are local. Without a database the
-platform uses the dataset's own `geo_country` and `asn` columns and says so in
-the overview.
+The free DB-IP Lite country and ASN databases (CC BY 4.0) ship with the project
+and are read locally, so countries and networks work on the first run without
+any download. `scripts/download_geoip.py` fetches a newer edition. To use
+MaxMind GeoLite2 instead, place `GeoLite2-Country.mmdb` and `GeoLite2-ASN.mmdb`
+in `data/geoip/`.
 
 ### Optional: Neo4j
 
@@ -117,14 +111,9 @@ cp .env.example .env && docker compose up -d --build     # platform + Neo4j on 1
 
 ### Settings
 
-Copy `.env.example` to `.env`. Every value is optional.
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD` | `bolt://localhost:7687`, `neo4j`, none | Optional graph database |
-| `GEOIP_COUNTRY_DB`, `GEOIP_ASN_DB` | first `.mmdb` of each kind in `data/geoip/` | Offline GeoIP databases |
-| `DATASET_STORE_DIR` | `data/raw/uploads` | Uploads, analysis snapshots, per-dataset outputs |
-| `BITCOIN_STANDARD_PORTS` | `8333` | Ports that count as standard |
+Every setting is optional. Copy `.env.example` to `.env` and see
+[`docs/pipeline.md`](docs/pipeline.md#settings) for the list, for example the
+folder to watch, the largest upload, or the ports that count as standard.
 
 ## 3. Going offline
 
@@ -132,8 +121,7 @@ Nothing calls an external service at run time: no CDN fonts or scripts, no
 blockchain API, no remote GeoIP lookup, no telemetry.
 
 **A machine that was online once** stays usable after it is disconnected, as
-soon as `bash run.sh` has created the environment (and, if wanted, the GeoIP
-databases and the Neo4j image have been downloaded).
+soon as `bash run.sh` has created the environment.
 
 **An air-gapped machine** gets a bundle built on a connected Linux machine with
 the same Python minor version and CPU architecture:
@@ -150,77 +138,76 @@ tar xzf bitcoin-investigation-platform-offline.tar.gz
 cd bitcoin-investigation-platform && bash run.sh --demo
 ```
 
-The target needs only Python. `run.sh` installs from the bundled wheels without
-touching the network, and it also works where the `venv` module and `pip` are
-missing. This path was tested inside a network namespace with no route out.
+The target needs only Python and about 600 MB of disk space. `run.sh` installs
+from the bundled wheels without touching the network, and it also works where
+the `venv` module and `pip` are missing. Uploads, watched traffic and settings of
+the machine it was built on are left out of the archive.
+
+This was tested from the unpacked archive to the running dashboard, which takes
+about a minute, with every network call recorded: none went to another machine
+([`docs/requirements.md`](docs/requirements.md#offline-check)).
 
 ## 4. Using the dashboard
 
-Everything happens on one page.
+Everything happens on one page. The bar at the top holds the dataset, the search
+and the buttons Upload, Seeds, Monitor and Report. Below it are the findings in
+one sentence, the ranked leads next to the investigation of the selected one,
+the world map and activity over time, the data quality, and the models with
+their evaluation. An empty installation offers to analyse the bundled example.
 
-```text
-┌ Top bar ─────────────────────────────────────────────────────────────────────────┐
-│ search │ dataset ▾ │ Delete │ Upload dataset │ Seeds │ Analyze │ Export │ Neo4j   │
-├ Key figures ─────────────────────────────────────────────────────────────────────┤
-│ transactions · value · sightings · wallets · actors · flagged · structures · seeds │
-│ leads by risk level for wallets, transactions, actors and origin IPs               │
-├ Activity & origin ───────────────────────────────────────────────────────────────┤
-│ transactions over time · origin countries · origin networks · origin confidence    │
-├ Leads ────────────────────────────┬ Investigation ───────────────────────────────┤
-│ Wallets │ Transactions │ Actors │  │ risk · level · confidence · entity · actor   │
-│ IPs │ Patterns │ Communities      │ WHY FLAGGED  points per signal, reasons,      │
-│ level filter · text filter        │              detectors, feature attributions  │
-│ ranked table (click a row)        │ LINK ANALYSIS  neighbourhood / follow the     │
-│                                   │              money / where it came from       │
-│                                   │ EVIDENCE  transactions · network · ownership  │
-│                                   │           · taint · patterns · features       │
-├───────────────────────────────────┴──────────────────────────────────────────────┤
-│ Data quality · Models & evaluation                                                │
-└───────────────────────────────────────────────────────────────────────────────────┘
-```
+![Follow the money: a trace from one wallet through a laundering structure](docs/images/follow-the-money.png)
 
 A typical investigation:
 
-1. **Upload** a capture, or open the demo. **Analyze** shows its progress stage
-   by stage.
-2. **Check the data quality** panel: rows read, rows rejected or repaired and
-   why, how the columns were understood, the amount unit that was detected.
-3. **Add seeds.** Paste known illicit addresses (the demo uses
-   `data/synthetic/seed_wallets.txt`). Risk is re-propagated in about a second;
-   no model is refitted. Seeds are optional: laundering structures, their
-   proceeds and their cash-out points are found without any.
-4. **Work the leads.** For each wallet lead:
-   - *Why flagged* splits the score into points from the anomaly, pattern,
-     taint and network signals, with the reason behind each.
-   - *Link analysis* draws its transactions, counterparties and the IPs they
-     were first seen from. **Follow the money** traces the funds forward in
-     time, **Where it came from** backward. Tracing stops at services such as
-     exchanges, which are marked. Click any node to investigate it next.
-   - *Evidence* lists its transactions, its network footprint, who owns and
-     operates it and why the platform thinks so, the taint path back to the
-     seed, its patterns and its raw features.
-5. **Switch the unit.** The Actors tab ranks whole operations (wallets operated
-   together). The IPs tab ranks the infrastructure transactions were first seen
-   from. The Transactions tab shows every network sighting of a transaction in
-   time order and why its origin was or was not attributed. Patterns lists each
-   peeling chain, layering structure, pass-through wallet and CoinJoin.
-6. **Export.** Ranked leads as CSV, and a Markdown evidence sheet for any lead.
+1. **Upload** a capture, or open the demo. The page shows the progress stage by
+   stage. *Data quality* says how the columns were understood and which rows
+   were rejected or repaired, and why.
+2. **Add seeds**, if there are any: known illicit addresses, such as a reported
+   ransom address (the demo uses `data/synthetic/seed_wallets.txt`). Risk is
+   propagated again in about a second. Without seeds the platform still finds
+   laundering structures, their proceeds and their cash-out points.
+3. **Work the leads.** *Why flagged* splits the score into points and gives the
+   reason for each. *Link analysis* draws the wallet with its transactions,
+   counterparties and IPs. **Follow the money** traces the funds forward in
+   time, **Where it came from** backward. The evidence tabs list transactions,
+   network, ownership, taint, structures and features.
+4. **Change the unit.** Actors ranks whole operations, IPs the infrastructure
+   behind them, Transactions the single payments with every sighting, and
+   Structures each peeling chain, layering structure, pass-through and CoinJoin.
+5. **Monitor.** Watch a folder for new capture files, or play a stored capture
+   back as live traffic. Every new lead raises an alert.
+6. **Report.** Print a case report with the evidence, the settings and the
+   SHA-256 of the source file. Ranked leads are also available as CSV, and each
+   lead as a Markdown sheet.
 
-Leads are investigative leads, not proof of identity, ownership or crime.
+![Live monitoring: alerts as traffic arrives](docs/images/live-monitoring.png)
+
+Leads are starting points for an investigator, not proof of identity, ownership
+or crime.
 
 ## 5. Command line
 
 ```bash
 uv run python scripts/run_analysis.py --input data/synthetic/transactions.csv \
     --seeds data/synthetic/seed_wallets.txt --output-dir data/processed     # leads, CSVs, evidence sheets
-uv run python scripts/evaluate_models.py       # the committed capture against its ground truth
-uv run python scripts/benchmark.py             # the same metrics over 10 newly generated captures
-uv run pytest -q                               # tests
-bash demo.sh                                   # generate, analyse, evaluate, test, build
+uv run python scripts/monitor.py --folder data/inbox                        # alerts for new traffic
+uv run pytest -q                                                            # tests
+bash demo.sh                                                                # generate, analyse, evaluate, test
 ```
 
-`make help` lists these as make targets. Options and output files are in
-[`docs/pipeline.md`](docs/pipeline.md).
+The figures in section 7 come from these:
+
+```bash
+uv run python scripts/evaluate_models.py       # the bundled capture against its ground truth
+uv run python scripts/benchmark.py             # ten newly generated captures
+uv run python scripts/stress_test.py           # a second, independent generator
+uv run python scripts/ablation.py              # what each part contributes
+uv run python scripts/calibrate_confidence.py --check     # is the confidence right?
+```
+
+Without `uv`, use `.venv/bin/python` instead of `uv run python`. `make help`
+lists the most common commands, and [`docs/pipeline.md`](docs/pipeline.md) has
+the options and output files.
 
 ## 6. How it works
 
@@ -235,9 +222,10 @@ capture file ─► ingest ─► GeoIP ─► flow index ─► patterns ─►
 ```
 
 - **A row is a sighting.** The same transaction appears once per relay that was
-  captured. The earliest sighting is taken as the origin only when its lead
-  over the next relay is clear and the IP is not a relay node. 91% of
-  transactions are attributed this way, 99.4% of them correctly.
+  captured. The earliest sighting is taken as the origin only when it is clearly
+  ahead of the next one and the IP is not a relay node. A later one takes its
+  place when it came from an IP the operator is known to use. 91% of
+  transactions are attributed this way, 99.5% of them correctly.
 - **Three levels of "who".** Addresses are merged into *entities* by ownership
   rules that refuse to decide when the evidence is ambiguous. Entities are
   joined into *actors* when two independent clues agree: the same broadcast IP,
@@ -250,13 +238,13 @@ capture file ─► ingest ─► GeoIP ─► flow index ─► patterns ─►
 - **Every score is explained.** With four signals the exact Shapley value of
   each is computed, so the points always add up to the score.
 
-The reasoning, formulas and references are in
-[`docs/technical-writeup.md`](docs/technical-writeup.md).
+The reasoning is in [`docs/technical-writeup.md`](docs/technical-writeup.md),
+the formulas and references are in [`docs/methods.md`](docs/methods.md).
 
 ## 7. Results
 
-The models never see the ground truth. Seed wallets are left out of every
-metric, because they are given, not detected. A "true lead" is an address of an
+Nothing is fitted to the ground truth of these captures. Seed wallets are left
+out of every metric, because they are given, not detected. A "true lead" is an address of an
 illicit actor, or an exchange deposit address an illicit actor cashes out
 through.
 
@@ -265,45 +253,31 @@ addresses each; `scripts/benchmark.py`):
 
 | Metric | Mean | Worst capture |
 |---|---|---|
-| Average precision of the wallet ranking | 0.967 | 0.959 |
-| ROC-AUC | 0.996 | 0.993 |
+| Average precision of the wallet ranking | 0.973 | 0.963 |
 | Precision of the top 100 leads | 1.000 | 1.000 |
-| HIGH or CRITICAL wallets: precision / recall | 0.972 / 0.866 | 0.956 / 0.833 |
-| MEDIUM or above: precision / recall | 0.858 / 0.948 | 0.801 / 0.931 |
+| HIGH or CRITICAL wallets: precision / recall | 0.997 / 0.875 | 0.985 / 0.856 |
+| MEDIUM or above: precision / recall | 0.927 / 0.947 | 0.891 / 0.931 |
+| Illicit transactions that lead to a finding at HIGH or above | 99.9% | 99.3% |
+| Ordinary transactions that do | 0.13% | 0.18% |
 | Entities: share of merged pairs with one true owner | 1.000 | 1.000 |
-| Actors: share of merged pairs in one true operation | 1.000 | 0.998 |
-| Origin IP attributions that are correct | 99.4% | 99.3% |
+| Origin IP attributions that are correct | 99.5% | 99.4% |
 
-| Found at HIGH or above | Share |
-|---|---|
-| Ransom collection addresses, including a group with no seed at all | 100% |
-| Peeling-chain hops and layering wallets | 99 to 100% |
-| Mule wallets | 94% |
-| Darknet vendor wallets (no seed, no laundering structure) | 95% |
-| Ransomware victims, who are licit and paid those addresses | 0% |
+None of the 1,108 ransomware victims in these captures reaches HIGH. No single
+signal comes close to the fused score (average precision: anomaly 0.86,
+structure 0.91, taint 0.90, network 0.79, fused 0.97). Precision and recall of
+the structure detectors: peeling chain 0.86 / 1.00, layering 1.00 / 1.00, rapid
+pass-through 0.98 / 1.00, CoinJoin 1.00 / 1.00.
 
-| Pattern detector | Precision | Recall |
-|---|---|---|
-| Peeling chain | 0.79 | 1.00 |
-| Layering | 1.00 | 1.00 |
-| Rapid pass-through | 0.98 | 1.00 |
-| CoinJoin | 1.00 | 1.00 |
+`scripts/stress_test.py` repeats the test on a second, independent generator,
+and `scripts/ablation.py` takes out one part of the pipeline at a time.
 
-No single signal comes close to the fused score (average precision: anomaly
-0.82, pattern 0.91, taint 0.86, network 0.79, fused 0.97). The peeling-chain
-figure, the ablations and the failure cases are discussed in the write-up.
-
-**The committed capture** (`data/synthetic/`, `scripts/evaluate_models.py`):
-432 wallets at HIGH or above with precision 0.97 and recall 0.89; the top 200
-leads are all correct; 91.0% of transactions attributed to an origin IP.
-
-**Run time** of the analysis on a laptop CPU:
+**Run time** of the analysis on a small cloud machine (two virtual CPUs at
+2.5 GHz, 2 GB of memory):
 
 | Transactions | Capture rows | Wallets | Time |
 |---|---|---|---|
-| 10,000 | 20,341 | 20,342 | 14 s |
-| 50,000 | 102,264 | 100,372 | 45 s |
-| 100,000 | 205,177 | 200,115 | 100 s |
+| 10,000 | 20,341 | 20,342 | 15 s |
+| 50,000 | 102,264 | 100,372 | 63 s |
 
 These numbers measure the method against a simulation. They show that it works
 as designed across many random economies, not how it would perform on real
@@ -314,19 +288,22 @@ case data.
 ```text
 backend/
   ingestion/     readers (CSV/JSON/XML, gzip), schema and aliases, normaliser, dataset store
+  monitoring/    watched folder and replay, alerts for new leads
   enrichment/    offline GeoIP country and ASN lookups
   correlation/   flows.py (time-ordered flow index), network.py (origin inference, IP footprints)
   ml/            patterns, entities (ownership, actors, embeddings), features, anomaly,
                  propagation, scoring (fusion, Shapley, reasons)
   graph/         Neo4j client
-  pipeline/      orchestrator, investigation (models and snapshot), views (queries, graphs, exports)
+  pipeline/      orchestrator, investigation (models and snapshot), views (queries, graphs),
+                 exports, case report
   api/main.py    FastAPI: routes at / and /api, built dashboard at /
 frontend/        React + Vite + Cytoscape dashboard; dist/ is the committed build
-scripts/         run_analysis, generate_dataset, evaluate_models, benchmark, load_demo,
-                 download_geoip, make_offline_bundle.sh
+scripts/         run_analysis, monitor, generate_dataset, evaluate_models, benchmark, stress_test,
+                 ablation, calibrate_confidence, load_demo, download_geoip, make_offline_bundle.sh
 data/synthetic/  demo capture (CSV, JSON, XML), seed list, ground truth
-docs/            technical write-up, pipeline, dataset, API, Neo4j
-tests/           ingestion, correlation, models, pipeline, API, Neo4j, quality floors
+data/geoip/      the bundled DB-IP Lite databases
+docs/            requirements, write-up, demo, methods, pipeline, dataset, API, Neo4j
+tests/           ingestion, correlation, models, pipeline, monitoring, reports, API, quality floors
 run.sh  demo.sh  Makefile  Dockerfile  docker-compose.yml
 ```
 
@@ -338,10 +315,11 @@ To change the dashboard: `cd frontend && npm ci && npm run dev` (it proxies
 | Symptom | What to do |
 |---|---|
 | `run.sh` says it cannot create a Python environment | Install `uv`, or `sudo apt install python3-venv`. Python must be 3.12 or newer |
+| The installation was interrupted | Start `run.sh` again. It completes what is missing |
 | The page at `/` is the API reference, not the dashboard | `frontend/dist` is missing. Run `cd frontend && npm ci && npm run build`, or use the offline bundle |
-| The Neo4j chip says offline | Start it (`docker compose up -d neo4j`) and check `NEO4J_PASSWORD` in `.env`. Everything else keeps working |
-| A dataset says it must be analysed again | It was analysed by an older version. Press **Analyze** |
-| Countries or networks look wrong or generic | No GeoIP database was found, so the dataset's own columns were used. Run `scripts/download_geoip.py` |
+| The foot of the page says Neo4j is not connected | Nothing depends on it. To use it, start it (`docker compose up -d neo4j`) and check `NEO4J_PASSWORD` in `.env` |
+| A dataset says it must be analysed again | It was analysed by an older version. Press **Analyse** |
+| Countries or networks look wrong | Addresses move. `uv run python -m backend.enrichment.geoip` names the edition in use, and `scripts/download_geoip.py` fetches a newer one |
 | Many rows rejected on upload | Open the data-quality panel: it lists the reasons, example rows and how each column was understood |
 
 ## 10. Limitations
@@ -358,13 +336,20 @@ To change the dashboard: `cd frontend && npm ci && npm run dev` (it proxies
   per deposit address. The clues behind every link are shown so an analyst can
   reject one.
 
-More detail is in section 8 of the write-up.
+[`docs/methods.md`](docs/methods.md#10-limitations) has more detail.
 
 ## Disclaimer
 
 A research prototype built for the Smart India Hackathon. All transactions,
 wallets and activities in the included data are synthetic. Generated IPs lie in
 public ranges so that GeoIP databases can resolve them, and say nothing about
-the real hosts at those addresses. GeoIP data: "IP Geolocation by DB-IP"
-(https://db-ip.com), CC BY 4.0. Scores are investigative leads, not proof of
+the real hosts at those addresses. Scores are investigative leads, not proof of
 identity, ownership or criminal activity.
+
+## Third-party material in this repository
+
+- **GeoIP data**: "IP Geolocation by DB-IP" (https://db-ip.com), CC BY 4.0, in `data/geoip/`.
+- **Swagger UI** for the API reference, Apache License 2.0, in `backend/api/swagger/`.
+- **Libraries and fonts of the dashboard**: licences in `frontend/dist/assets/licenses.txt` and
+  `licenses-fonts.txt`, linked at the bottom of the page.
+- **Country outlines**: Natural Earth, public domain.

@@ -9,3 +9,4 @@ docker-compose.yml text eol=lf
 *.csv -text
 *.mmdb binary
 *.gz binary
+*.xz binary

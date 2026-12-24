@@ -32,33 +32,51 @@ need_python() {
     || { echo "Python 3.12 or newer is required (found: $("$PYTHON_BIN" --version 2>&1 || echo none))." >&2; exit 1; }
 }
 
+# An environment counts only when it is complete: an interrupted installation leaves a Python without the packages.
+complete() {
+  "$@" -c 'import sys; from importlib.util import find_spec
+names = ("dotenv", "fastapi", "geoip2", "neo4j", "pandas", "python_multipart", "sklearn", "uvicorn")
+sys.exit(sys.version_info < (3, 12) or any(find_spec(name) is None for name in names))' >/dev/null 2>&1
+}
+
+not_installed() {
+  echo "The dependencies could not be installed, see above. Start again once the connection is back, or use the offline bundle (README, \"Going offline\")." >&2
+  exit 1
+}
+
+# Said now, and not after the demo has been analysed.
+if timeout 2 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$HOST" "$PORT" 2>/dev/null; then
+  echo "Port $PORT is in use. If that is the platform, open http://$HOST:$PORT/. Otherwise take another port: PORT=8001 bash run.sh" >&2
+  exit 1
+fi
+
 # 1. Python environment. In order: an environment from an earlier run; uv with the lock file; python3 -m venv
 #    with pip (from ./wheelhouse when it exists, so no network); and, on a machine without the venv module,
 #    a plain install next to the code using the pip wheel that the offline bundle carries.
 DEPS_PATH="$ROOT/.deps${PYTHONPATH:+:$PYTHONPATH}"
-if [ -x .venv/bin/python ]; then
+if complete .venv/bin/python; then
   PY=(.venv/bin/python)
-elif [ -d .deps ]; then
+elif [ -d .deps ] && complete env "PYTHONPATH=$DEPS_PATH" "$PYTHON_BIN"; then
   PY=(env "PYTHONPATH=$DEPS_PATH" "$PYTHON_BIN")
 elif command -v uv >/dev/null 2>&1 && [ ! -d wheelhouse ]; then
   say "Creating .venv with uv (locked dependencies)"
-  uv sync --no-dev
+  uv sync --no-dev || not_installed
   PY=(.venv/bin/python)
 else
   need_python
   if "$PYTHON_BIN" -m venv .venv >/dev/null 2>&1; then
     if [ -d wheelhouse ]; then
       say "Installing dependencies into .venv from ./wheelhouse (no network)"
-      .venv/bin/python -m pip install --quiet --no-index --find-links wheelhouse -r requirements.txt
+      .venv/bin/python -m pip install --quiet --no-index --find-links wheelhouse -r requirements.txt || not_installed
     else
       say "Installing dependencies into .venv from PyPI"
-      .venv/bin/python -m pip install --quiet -r requirements.txt
+      .venv/bin/python -m pip install --quiet -r requirements.txt || not_installed
     fi
     PY=(.venv/bin/python)
   elif ls wheelhouse/pip-*.whl >/dev/null 2>&1; then
     rm -rf .venv
     say "This Python has no venv module: installing dependencies into ./.deps with the bundled pip (no network)"
-    "$PYTHON_BIN" "$(ls wheelhouse/pip-*.whl | head -n 1)/pip" install --quiet --no-index --find-links wheelhouse --target .deps -r requirements.txt
+    "$PYTHON_BIN" "$(ls wheelhouse/pip-*.whl | head -n 1)/pip" install --quiet --no-index --find-links wheelhouse --target .deps -r requirements.txt || not_installed
     PY=(env "PYTHONPATH=$DEPS_PATH" "$PYTHON_BIN")
   else
     rm -rf .venv
@@ -80,10 +98,9 @@ if [ ! -f frontend/dist/index.html ]; then
   fi
 fi
 
-# 4. GeoIP: optional, but say so when it is missing.
-if ! ls data/geoip/*.mmdb >/dev/null 2>&1; then
+# 4. GeoIP: the DB-IP Lite databases ship with the project (data/geoip/*.mmdb.xz) and are read in place.
+if ! compgen -G 'data/geoip/*.mmdb*' >/dev/null; then
   say "No GeoIP database in data/geoip/: country/ASN will come from the dataset's own columns."
-  say "  Online once:  python3 scripts/download_geoip.py"
 fi
 
 # 5. Optional Neo4j.

@@ -58,8 +58,8 @@ from backend.ml.entities import EntityClustering
 
 @dataclass
 class TaintInfo:
-    score: float
-    tainted_value: float
+    score: float            # strength as evidence: the traced share, discounted for every change of hands on the way
+    tainted_value: float    # value received that leads back to the source, undiscounted
     received_value: float
     hops: int
     seed: str
@@ -69,8 +69,8 @@ class TaintInfo:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "score": round(self.score, 4), "tainted_value": round(self.tainted_value, 8), "received_value": round(self.received_value, 8),
-            "hops": self.hops, "seed": self.seed, "parent": self.parent, "parent_txid": self.parent_txid, "reason": self.reason,
+            "score": round(self.score, 4), "share": round(min(self.tainted_value / self.received_value, 1.0), 4) if self.received_value else 0.0,
+            "tainted_value": round(self.tainted_value, 8), "received_value": round(self.received_value, 8), "hops": self.hops, "seed": self.seed, "parent": self.parent, "parent_txid": self.parent_txid, "reason": self.reason,
         }
 
 
@@ -112,7 +112,8 @@ class PropagationResult:
 
 def _haircut(flows: FlowIndex, base: dict[str, tuple[float, str, str]], decay: float, min_taint: float,
              service: dict[str, float] | None, entity_of: dict[str, str] | None,
-             launderers: set[str] | frozenset[str] | None = None, spent_decay: float | None = None) -> tuple[dict[str, TaintInfo], dict[str, float]]:
+             launderers: set[str] | frozenset[str] | None = None, spent_decay: float | None = None,
+             payments: set[tuple[str, str]] | frozenset[tuple[str, str]] = frozenset()) -> tuple[dict[str, TaintInfo], dict[str, float]]:
     """Replay the transactions in time order, carrying value-weighted taint forward from the ``base`` addresses.
 
     ``base`` maps a source address to (taint, origin shown as evidence, reason). The per-hop ``decay`` is the
@@ -124,6 +125,10 @@ def _haircut(flows: FlowIndex, base: dict[str, tuple[float, str, str]], decay: f
     its taint (``decay``). Money passed on by anyone else has already changed hands to somebody who shows
     no laundering behaviour - a shop, a seller, an unwitting recipient - so it is discounted by the
     steeper ``spent_decay``: whoever *they* pay is two steps removed from the crime.
+
+    ``payments`` are the outputs ``(txid, address)`` with which an operation paid an outsider, such as what a
+    peeling chain peels off to somebody who is no service. They have changed hands as well, so the same
+    ``spent_decay`` applies: the payee can tell who paid, but being paid is not taking part.
     """
     wallets: dict[str, TaintInfo] = {}
     tx_taint: dict[str, float] = {}
@@ -131,26 +136,29 @@ def _haircut(flows: FlowIndex, base: dict[str, tuple[float, str, str]], decay: f
         return wallets, tx_taint
     service = service or {}
     received: dict[str, float] = {}
-    tainted: dict[str, float] = {}
+    tainted: dict[str, float] = {}     # value weighted by how strong the evidence still is
+    traced: dict[str, float] = {}      # value that leads back to a source, whatever happened on the way
     hops: dict[str, int] = {address: 0 for address in base}
     origin: dict[str, str] = {address: seed for address, (_, seed, _) in base.items()}
     best: dict[str, tuple[float, str, str]] = {}
 
+    spent = decay if spent_decay is None else spent_decay
     for tx in flows.txs:
-        dirty = 0.0
+        dirty = followed = 0.0
         source, strongest = "", 0.0
         for address, amount in tx.inputs:
             entry = base.get(address)
             if entry is not None:
-                share = entry[0]
+                share, part = entry[0], 1.0
             else:
                 total = received.get(address, 0.0)
-                share = tainted.get(address, 0.0) / total if total > 0 else 0.0
-                if share and service:
-                    share *= 1.0 - service.get(address, 0.0)
+                open_book = 1.0 - service.get(address, 0.0)   # what a service pays out cannot be told apart from everybody else's money
+                share = tainted.get(address, 0.0) / total * open_book if total > 0 else 0.0
+                part = traced.get(address, 0.0) / total * open_book if total > 0 else 0.0
             if share:
                 value = amount * share
                 dirty += value
+                followed += amount * part
                 if value > strongest:
                     source, strongest = address, value
         total_in = tx.total_in
@@ -165,33 +173,34 @@ def _haircut(flows: FlowIndex, base: dict[str, tuple[float, str, str]], decay: f
                 continue
             if owner is not None and entity_of.get(address) == owner:
                 kept = 1.0
-            elif launderers is not None and source not in launderers and source not in base:
-                kept = spent_decay if spent_decay is not None else decay
+            elif (tx.txid, address) in payments or (launderers is not None and source not in launderers and source not in base):
+                kept = spent
             else:
                 kept = decay
             value = amount * share * kept
             tainted[address] = tainted.get(address, 0.0) + value
+            traced[address] = traced.get(address, 0.0) + amount * followed / total_in
             if value > best.get(address, (0.0, "", ""))[0]:
                 best[address] = (value, source, tx.txid)
                 hops[address] = hops.get(source, 0) + 1
                 origin[address] = origin.get(source, "")
 
     for address, (score, seed, reason) in base.items():
-        wallets[address] = TaintInfo(score, received.get(address, 0.0) * score, received.get(address, 0.0), 0, seed, "" if reason == "seed" else seed, "", reason)
+        wallets[address] = TaintInfo(score, received.get(address, 0.0), received.get(address, 0.0), 0, seed, "" if reason == "seed" else seed, "", reason)
     for address, value in tainted.items():
         score = value / received[address] if received.get(address) else 0.0
         if score >= min_taint:
             _, parent, txid = best[address]
-            wallets[address] = TaintInfo(min(score, 1.0), value, received[address], hops.get(address, 1), origin.get(address, ""), parent, txid, "downstream")
+            wallets[address] = TaintInfo(min(score, 1.0), traced[address], received[address], hops.get(address, 1), origin.get(address, ""), parent, txid, "downstream")
     return wallets, tx_taint
 
 
 def propagate_risk(flows: FlowIndex, seeds: list[str], clustering: EntityClustering | None = None,
                    decay: float = 0.9, co_owned: float = 0.9, min_taint: float = 1e-4,
                    service: dict[str, float] | None = None, launderers: set[str] | frozenset[str] | None = None,
-                   spent_decay: float | None = None) -> PropagationResult:
+                   spent_decay: float | None = None, payments: set[tuple[str, str]] | frozenset[tuple[str, str]] = frozenset()) -> PropagationResult:
     """Haircut taint from ``seeds``. ``service`` maps addresses to a 0-1 service score that discounts what they pass on;
-    ``launderers`` / ``spent_decay`` make taint fade faster once it is spent by uninvolved wallets (see ``_haircut``)."""
+    ``launderers`` / ``spent_decay`` / ``payments`` make taint fade faster once it has left the operation (see ``_haircut``)."""
     known = [seed for seed in dict.fromkeys(seeds) if seed in flows.first_seen]
     base: dict[str, tuple[float, str, str]] = {seed: (1.0, seed, "seed") for seed in known}
     co_owned_addresses = []
@@ -201,13 +210,14 @@ def propagate_risk(flows: FlowIndex, seeds: list[str], clustering: EntityCluster
                 if address not in base:
                     base[address] = (co_owned, seed, "co_owned")
                     co_owned_addresses.append(address)
-    wallets, tx_taint = _haircut(flows, base, decay, min_taint, service, clustering.entity_of if clustering is not None else None, launderers, spent_decay)
+    wallets, tx_taint = _haircut(flows, base, decay, min_taint, service, clustering.entity_of if clustering is not None else None, launderers, spent_decay, payments)
     return PropagationResult(wallets, tx_taint, known, co_owned_addresses)
 
 
 def propagate_proceeds(flows: FlowIndex, sources: dict[str, float], clustering: EntityClustering | None = None,
                        decay: float = 0.9, min_taint: float = 1e-4, service: dict[str, float] | None = None,
-                       launderers: set[str] | frozenset[str] | None = None, spent_decay: float | None = None) -> tuple[dict[str, TaintInfo], dict[str, float]]:
+                       launderers: set[str] | frozenset[str] | None = None, spent_decay: float | None = None,
+                       payments: set[tuple[str, str]] | frozenset[tuple[str, str]] = frozenset()) -> tuple[dict[str, TaintInfo], dict[str, float]]:
     """Follow funds that leave a detected laundering structure (no seed needed).
 
     ``sources`` maps the wallets inside a structure to their evidence strength. The result gives, for every
@@ -216,7 +226,7 @@ def propagate_proceeds(flows: FlowIndex, sources: dict[str, float], clustering: 
     Returns (address -> taint, txid -> tainted share of its inputs); the source wallets are not included.
     """
     base = {address: (float(score), address, "structure") for address, score in sources.items() if address in flows.first_seen and score > 0}
-    wallets, tx_taint = _haircut(flows, base, decay, min_taint, service, clustering.entity_of if clustering is not None else None, launderers, spent_decay)
+    wallets, tx_taint = _haircut(flows, base, decay, min_taint, service, clustering.entity_of if clustering is not None else None, launderers, spent_decay, payments)
     return {address: info for address, info in wallets.items() if address not in base}, tx_taint
 
 
@@ -294,14 +304,18 @@ class NetworkAssociation:
     """Per-address risk inherited through shared IPs, and how dirty each IP is."""
 
     signal: dict[str, float]                   # address -> 0-1 association signal
-    evidence: dict[str, dict[str, Any]]        # address -> the IP that contributes most
+    evidence: dict[str, dict[str, Any]]        # address -> the IP that contributes most, and the other operators' wallets on it
     ip_dirtiness: dict[str, float]             # ip -> share of its attributed traffic that comes from flagged wallets
     ip_flagged_wallets: dict[str, int]         # ip -> wallets on it with direct evidence
 
 
 def propagate_network_association(network: NetworkCorrelation, direct: dict[str, float], rounds: int = 2, damping: float = 0.7,
-                                  smoothing: float = 1.0, flagged_at: float = 0.5) -> NetworkAssociation:
-    """Carry risk across shared IPs. ``direct`` maps addresses to 0-1 evidence from the blockchain layer."""
+                                  smoothing: float = 1.0, flagged_at: float = 0.5, operator_of: dict[str, str] | None = None) -> NetworkAssociation:
+    """Carry risk across shared IPs. ``direct`` maps addresses to 0-1 evidence from the blockchain layer.
+
+    With ``operator_of`` (address -> actor), only the traffic of *other* operators on an IP counts: evidence inside one
+    operator is shared directly, and counting it again because its wallets use one IP would be the same evidence twice.
+    """
     addresses = list(network.wallets)
     if not addresses:
         return NetworkAssociation({}, {}, {}, {})
@@ -322,19 +336,26 @@ def propagate_network_association(network: NetworkCorrelation, direct: dict[str,
     risk = evidence.copy()
     signal = np.zeros(len(addresses))
     contribution = np.zeros(counts.size)
+    # Leave-one-out: only what the *other* operators on an IP do counts, so nobody is associated with themselves.
+    operators = {name: position for position, name in enumerate(dict.fromkeys((operator_of or {}).get(address, address) for address in addresses))}
+    operator = np.array([operators[(operator_of or {}).get(address, address)] for address in addresses])
+    own_group = np.unique(operator[rows_a] * len(ips) + cols_a, return_inverse=True)[1]  # one number per (operator, IP)
+    own_total = np.bincount(own_group, weights=counts)[own_group]
     for _ in range(max(1, rounds)):
         ip_dirty_mass = usage.T @ risk
-        # Leave-one-out: what the *other* traffic on an IP says, so a wallet is never associated with itself.
-        others_mass = ip_dirty_mass[cols_a] - counts * risk[rows_a]
-        others_total = ip_total[cols_a] - counts + smoothing
+        others_mass = ip_dirty_mass[cols_a] - np.bincount(own_group, weights=counts * risk[rows_a])[own_group]
+        others_total = ip_total[cols_a] - own_total + smoothing
         contribution = counts / address_total[rows_a] * np.clip(others_mass / others_total, 0.0, 1.0)
         signal = np.bincount(rows_a, weights=contribution, minlength=len(addresses))
         risk = np.maximum(evidence, damping * signal)
     dirtiness = (usage.T @ risk) / (ip_total + smoothing)
     flagged = usage.T @ (evidence >= flagged_at).astype(float)
+    wallets_there = np.bincount(cols_a, minlength=len(ips))[cols_a] - np.bincount(own_group)[own_group]  # other operators' wallets on the IP
+    is_flagged = (evidence[rows_a] >= flagged_at).astype(float)
+    flagged_there = np.bincount(cols_a, weights=is_flagged, minlength=len(ips))[cols_a] - np.bincount(own_group, weights=is_flagged)[own_group]
     # Which IP explains each address's association best.
     best: dict[str, dict[str, Any]] = {}
-    order = np.argsort(-contribution)
+    order = np.argsort(-contribution, kind="stable")
     seen = set()
     for position in order:
         if contribution[position] <= 0:
@@ -343,11 +364,9 @@ def propagate_network_association(network: NetworkCorrelation, direct: dict[str,
         if row in seen:
             continue
         seen.add(row)
-        ip = ips[int(cols_a[position])]
-        column = int(cols_a[position])
-        best[addresses[row]] = {"ip": ip, "share_of_spends": round(float(counts[position] / address_total[row]), 4),
+        best[addresses[row]] = {"ip": ips[int(cols_a[position])], "share_of_spends": round(float(counts[position] / address_total[row]), 4),
                                 "ip_flagged_share": round(float(np.clip(others_mass[position] / others_total[position], 0, 1)), 4),
-                                "wallets_on_ip": len(network.ip_wallets.get(ip, ())), "flagged_wallets_on_ip": int(flagged[column])}
+                                "wallets_on_ip": int(wallets_there[position]), "flagged_wallets_on_ip": int(flagged_there[position])}
     return NetworkAssociation(
         signal={address: float(value) for address, value in zip(addresses, signal) if value > 0},
         evidence=best,

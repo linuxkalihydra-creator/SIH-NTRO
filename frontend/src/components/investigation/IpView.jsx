@@ -50,7 +50,7 @@ function WalletsTab({ wallets, total, onSelect, seedSet }) {
             render: (w) => (
               <span className="id-cell">
                 <EntityLink type="wallet" id={w.wallet_id} level={w.risk_level} onSelect={onSelect} head={12} tail={8} />
-                {seedSet.has(String(w.wallet_id)) && <span className="seed-tag">SEED</span>}
+                {seedSet.has(String(w.wallet_id)) && <span className="seed-tag">seed</span>}
               </span>
             ),
           },
@@ -157,9 +157,10 @@ export default function IpView({ datasetId, id, refresh, onSelect, seedSet, view
         score={d.risk_score}
         level={d.risk_level}
         confidence={d.confidence}
+        confidenceTitle="Grows with the number of transactions and with how clearly this IP was their first sighting"
+        rank={d.rank}
         chips={(
           <>
-            {isNum(d.rank) && <span className="chip chip-small chip-muted">rank #{fmtInt(d.rank)}</span>}
             {(d.country || Number(d.asn) > 0 || d.as_org) && (
               <span className="chip chip-small" title="Where the address is registered"><Where country={d.country} asn={d.asn} org={d.as_org} /></span>
             )}

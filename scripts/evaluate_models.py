@@ -116,8 +116,12 @@ def main() -> None:
 
     transactions = metrics["transactions"]
     print("\n## Transaction leads (against the dataset's behaviour labels)\n")
-    print(f"Fused transaction risk ROC-AUC {transactions.get('transaction_auc')}, anomaly ensemble alone {transactions.get('transaction_anomaly_only_auc')}; "
-          f"{transactions.get('high_risk_transactions')} transactions at HIGH+ with precision {transactions.get('high_risk_precision')}.")
+    print("A transaction is reached when it, or a wallet that takes part in it, is a finding at HIGH or above.\n")
+    print("| Label | Kind | Transactions | Flagged themselves | Reached |\n|---|---|---|---|---|")
+    for row in transactions.get("labels", []):
+        print(f"| {row['label']} | {row['group']} | {row['transactions']:,} | {row['flagged'] / row['transactions']:.1%} | {row['reached'] / row['transactions']:.1%} |")
+    print(f"\n{transactions.get('high_risk_transactions')} transactions are at HIGH or above, {transactions.get('high_risk_precision', 0):.1%} of them labelled illicit. "
+          f"Ranking transactions by the riskiest finding in them: ROC-AUC {transactions.get('transaction_auc')}.")
     if args.json:
         Path(args.json).write_text(json.dumps(metrics, indent=1), encoding="utf-8")
 

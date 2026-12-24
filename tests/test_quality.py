@@ -26,7 +26,7 @@ def test_ranked_leads_are_mostly_true_leads(measured):
     assert wallets["strict"]["roc_auc"] > 0.95 and wallets["investigative"]["average_precision"] > 0.8
     assert wallets["investigative"]["precision_at_25"] >= 0.95
     assert wallets["investigative"]["high_precision"] > 0.85 and wallets["investigative"]["high_recall"] > 0.5
-    assert wallets["investigative"]["medium_precision"] > 0.6
+    assert wallets["investigative"]["medium_precision"] > 0.7
 
 
 def test_fused_score_beats_every_single_signal(measured):
@@ -40,6 +40,16 @@ def test_victims_are_not_flagged(measured):
     _, _, metrics = measured
     victims = next(row for row in metrics["wallets"]["by_role"] if row["role"].startswith("ransomware victims"))
     assert victims["high_or_above"] <= 0.05 and victims["medium_or_above"] <= 0.15
+
+
+def test_exchanges_seen_through_a_short_capture_are_still_recognised(measured):
+    """With 1,500 transactions each deposit address looks like a small private owner; only the operator as a whole looks like a service."""
+    investigation, truth, _ = measured
+    wallets, labels = investigation.wallets, truth["wallets"]
+    deposits = [address for address in wallets.index if labels[address]["role"] == "exchange_deposit" and not labels[address].get("cashout_for")]
+    assert len(deposits) > 100 and (wallets.loc[deposits, "risk_score"] >= 35).mean() < 0.3
+    operators = {labels[address].get("group") for address in wallets.index if labels[address]["illicit"] and wallets.service_score[address] >= 0.5}
+    assert operators <= {None}  # a criminal group with many payers is not taken for a service
 
 
 def test_ownership_clusters_are_pure(measured):

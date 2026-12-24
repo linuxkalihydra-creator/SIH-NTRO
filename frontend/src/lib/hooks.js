@@ -49,3 +49,14 @@ export function useDebounced(value, delay = 200) {
   }, [value, delay]);
   return settled;
 }
+
+/** The present time, updated every `interval` ms while `running`. */
+export function useNow(running, interval = 1000) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!running) return undefined;
+    const timer = setInterval(() => setNow(Date.now()), interval);
+    return () => clearInterval(timer);
+  }, [running, interval]);
+  return now;
+}

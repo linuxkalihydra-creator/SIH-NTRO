@@ -37,10 +37,12 @@ SUMMARY = (
     ("Wallet leads, investigative: average precision", lambda r: r["wallets"]["investigative"]["average_precision"]),
     ("Precision of the top 100 leads", lambda r: r["wallets"]["investigative"]["precision_at_100"]),
     ("Precision of the top 400 leads", lambda r: r["wallets"]["investigative"]["precision_at_400"]),
+    ("Actors at HIGH or above: precision", lambda r: r["wallets"]["actors"]["high_precision"]),
     ("HIGH or above: precision", lambda r: r["wallets"]["investigative"]["high_precision"]),
     ("HIGH or above: recall", lambda r: r["wallets"]["investigative"]["high_recall"]),
     ("MEDIUM or above: precision", lambda r: r["wallets"]["investigative"]["medium_precision"]),
     ("MEDIUM or above: recall", lambda r: r["wallets"]["investigative"]["medium_recall"]),
+    ("Confidence of flagged leads: average gap to the truth", lambda r: r["wallets"]["confidence"]["calibration_error"]),
     ("Anomaly signal alone: average precision", lambda r: r["wallets"]["anomaly_only"]["average_precision"]),
     ("Pattern signal alone: average precision", lambda r: r["wallets"]["pattern_only"]["average_precision"]),
     ("Taint signal alone: average precision", lambda r: r["wallets"]["taint_only"]["average_precision"]),
@@ -49,12 +51,18 @@ SUMMARY = (
     ("Entity clustering: pair recall", lambda r: r["entities"]["entities"]["pair_recall"]),
     ("Actor grouping: pair precision", lambda r: r["entities"]["actors"]["pair_precision"]),
     ("Actor grouping: pair recall", lambda r: r["entities"]["actors"]["pair_recall"]),
+    ("Suggested same-owner pairs (graph embedding): precision", lambda r: r["entities"]["suggestions"]["precision"]),
+    ("Communities (graph embedding): share of illicit wallets in mostly illicit ones", lambda r: r["entities"]["communities"]["illicit_gathered"]),
+    ("Communities (graph embedding): illicit share of those", lambda r: r["entities"]["communities"]["purity"]),
     ("Origin IP: attributed share", lambda r: r["origin"]["attributed_share"]),
     ("Origin IP: precision of attributions", lambda r: r["origin"]["attributed_precision"]),
     ("Origin IP: plain first-seen accuracy", lambda r: r["origin"]["first_seen_accuracy"]),
-    ("Transaction risk ROC-AUC", lambda r: r["transactions"].get("transaction_auc", float("nan"))),
+    ("Illicit transactions that lead to a finding at HIGH or above", lambda r: r["transactions"]["illicit"]["reached"] / r["transactions"]["illicit"]["transactions"]),
+    ("Ordinary transactions that do", lambda r: r["transactions"]["ordinary"]["reached"] / r["transactions"]["ordinary"]["transactions"]),
     ("Analysis seconds", lambda r: r["seconds"]),
 )
+# For these the worst world is the one with the largest value.
+LOWER_IS_BETTER = {"Confidence of flagged leads: average gap to the truth", "Ordinary transactions that do", "Analysis seconds"}
 
 
 def run_world(records: int, seed: int) -> dict:
@@ -89,8 +97,9 @@ def main() -> None:
         print("| Metric | Mean | Worst world |\n|---|---|---|")
         for label, getter in SUMMARY:
             values = np.array([getter(result) for result in results], dtype=float)
-            worst = values.max() if label == "Analysis seconds" else values.min()
-            print(f"| {label} | {np.nanmean(values):.3f} | {worst:.3f} |")
+            worst = np.nanmax(values) if label in LOWER_IS_BETTER else np.nanmin(values)
+            digits = 4 if worst < 0.01 else 3
+            print(f"| {label} | {np.nanmean(values):.{digits}f} | {worst:.{digits}f} |")
         print("\n### Pattern detectors (pooled over all worlds)\n")
         print("| Detector | Precision | Recall | Generated transactions |\n|---|---|---|---|")
         for index, row in enumerate(results[0]["patterns"]):

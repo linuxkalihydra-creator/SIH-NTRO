@@ -1,14 +1,17 @@
 /** Building blocks shared by the wallet / transaction / actor / IP / pattern / community views. */
 
 import { Suspense, lazy } from 'react';
-import { getGraph, reportUrl } from '../../api/client.js';
+import { caseReportUrl, getGraph, reportUrl } from '../../api/client.js';
 import useApi from '../../lib/useApi.js';
 import { GRAPH_MODES } from '../../lib/hash.js';
 import {
+  CONFIDENCE_HELP,
   SIGNALS,
   SIGNAL_LABELS,
   asArray,
+  countryName,
   fmtAsn,
+  fmtInt,
   fmtNum,
   fmtPct,
   fmtScore,
@@ -17,25 +20,30 @@ import {
   isStandardPort,
   patternLabel,
   roleLabel,
+  roundPoints,
 } from '../../lib/format.js';
 import { ApiState, ConfidenceMeter, CopyButton, EntityLink, RiskBadge, Segmented, StatusBox, Tabs } from '../common.jsx';
 import DataTable from '../DataTable.jsx';
+import Icon from '../Icon.jsx';
 
 // Cytoscape is large; load it on demand as its own chunk.
 const InvestigationGraph = lazy(() => import('../graph/InvestigationGraph.jsx'));
 
-export function Header({ kind, id, score, level, confidence, confidenceLabel, isSeed, chips, actions, children }) {
+const ALL_OF = { Wallet: 'wallets', Transaction: 'transactions', Actor: 'actors', 'IP address': 'IPs' };
+
+/** `rank` is the position among the leads the analysis found; a known seed has none (0) and shows no chip. */
+export function Header({ kind, id, name, score, level, confidence, confidenceTitle = CONFIDENCE_HELP, rank, isSeed, chips, actions, children }) {
   return (
     <div className="inv-header">
       <div className="inv-title">
         <span className="kind-tag">{kind}</span>
-        <code className="inv-id" title={id}>{id}</code>
-        <CopyButton text={id} />
+        {name ? <span className="inv-id">{name}</span> : <><code className="inv-id" title={id}>{id}</code><CopyButton text={id} /></>}
       </div>
       <div className="inv-meta">
         {(isNum(score) || level) && <RiskBadge score={score} level={level} />}
-        <ConfidenceMeter value={confidence} label={confidenceLabel} />
-        {isSeed && <span className="seed-tag seed-tag-large" title="Known illicit seed wallet supplied by the investigator">SEED</span>}
+        {!isSeed && <ConfidenceMeter value={confidence} title={confidenceTitle} />}
+        {isSeed && <span className="seed-tag seed-tag-large" title="Known illicit wallet, supplied by the investigator">Known seed</span>}
+        {rank > 0 && <span className="chip chip-small chip-muted" title="By risk, known seeds left out; the same number as in the exports">Rank {fmtInt(rank)} of all {ALL_OF[kind]}</span>}
         {chips}
       </div>
       {children}
@@ -51,9 +59,25 @@ export function ReportLink({ datasetId, kind, id }) {
       className="btn btn-small"
       href={reportUrl(datasetId, kind, id)}
       download
-      title="Download this lead as a Markdown evidence sheet for the case file"
+      title="Download everything known about this lead as a Markdown sheet"
     >
-      <span aria-hidden="true">↓</span> Evidence sheet
+      <Icon name="download" size={14} /> Evidence sheet
+    </a>
+  );
+}
+
+/** The printable case report on one actor, in its own tab. */
+export function CaseReportLink({ datasetId, actorId }) {
+  if (!actorId) return null;
+  return (
+    <a
+      className="btn btn-small"
+      href={caseReportUrl(datasetId, { actorId })}
+      target="_blank"
+      rel="noreferrer"
+      title={`Printable report on actor ${actorId}: its evidence, IP addresses and deposit addresses, with the hash of the source file`}
+    >
+      <Icon name="print" size={14} /> Case report on {actorId}
     </a>
   );
 }
@@ -70,11 +94,23 @@ export function Section({ title, aside, children, id }) {
   );
 }
 
+/** Points per signal and per reason as they are shown: the reasons add up to their signal, the signals to the score. */
+function pointsAsShown(detail) {
+  const signals = roundPoints(SIGNALS.map((key) => detail.contributions[key]), detail.risk_score);
+  const reasons = asArray(detail.reasons).map(() => 0);
+  SIGNALS.forEach((key, position) => {
+    const own = asArray(detail.reasons).flatMap((r, i) => ((r.category === 'seed' ? 'taint' : r.category) === key && r.contribution > 0 ? [i] : []));
+    roundPoints(own.map((i) => detail.reasons[i].contribution), signals[position]).forEach((value, n) => { reasons[own[n]] = value; });
+  });
+  return { signals, reasons };
+}
+
 /** Stacked horizontal bar of risk points per signal (sums to risk_score out of 100). */
-export function ContributionBar({ contributions, signals, riskScore }) {
-  const parts = SIGNALS.map((key) => ({
+export function ContributionBar({ contributions, shown, signals, riskScore }) {
+  const parts = SIGNALS.map((key, i) => ({
     key,
     points: isNum(contributions?.[key]) ? Math.max(0, contributions[key]) : 0,
+    text: shown[i].toFixed(1),
     signal: signals?.[key],
   }));
   const total = parts.reduce((acc, p) => acc + p.points, 0);
@@ -87,16 +123,16 @@ export function ContributionBar({ contributions, signals, riskScore }) {
       <div
         className="contrib-bar"
         role="img"
-        aria-label={`Risk ${fmtScore(riskScore ?? total)} of 100: ${parts.map((p) => `${SIGNAL_LABELS[p.key]} ${p.points.toFixed(1)} points`).join(', ')}`}
+        aria-label={`Risk ${fmtScore(riskScore ?? total)} of 100: ${parts.map((p) => `${SIGNAL_LABELS[p.key]} ${p.text} points`).join(', ')}`}
       >
         {parts.filter((p) => p.points > 0).map((p) => (
           <span
             key={p.key}
             className={`contrib-seg sig-${p.key}`}
             style={{ width: `${(p.points / scale) * 100}%` }}
-            title={`${SIGNAL_LABELS[p.key]}: ${p.points.toFixed(1)} pts${isNum(p.signal) ? ` (signal ${fmtNum(p.signal, 2)})` : ''}`}
+            title={`${SIGNAL_LABELS[p.key]}: ${p.text} pts${isNum(p.signal) ? ` (signal ${fmtNum(p.signal, 2)})` : ''}`}
           >
-            {p.points / scale >= 0.1 && <span className="contrib-seg-label">{p.points.toFixed(1)}</span>}
+            {p.points / scale >= 0.1 && <span className="contrib-seg-label">{p.text}</span>}
           </span>
         ))}
       </div>
@@ -105,8 +141,8 @@ export function ContributionBar({ contributions, signals, riskScore }) {
         {parts.map((p) => (
           <li key={p.key}>
             <span className={`dot sig-${p.key}`} aria-hidden="true" />
-            {SIGNAL_LABELS[p.key]} <strong>{p.points.toFixed(1)}</strong> pts
-            {isNum(p.signal) && <span className="muted"> · signal {fmtNum(p.signal, 2)}</span>}
+            {SIGNAL_LABELS[p.key]} <strong>{p.text}</strong>
+            {isNum(p.signal) && <span className="muted" title="Strength of this signal from 0 to 1, before weighting"> (signal {fmtNum(p.signal, 2)})</span>}
           </li>
         ))}
       </ul>
@@ -114,29 +150,34 @@ export function ContributionBar({ contributions, signals, riskScore }) {
   );
 }
 
-export function Reasons({ reasons, onSelect }) {
+const CATEGORY_LABELS = { pattern: 'structure' };
+
+/** `points`: what each reason adds to the score, for leads that have a score of their own. */
+export function Reasons({ reasons, points, onSelect }) {
   const list = asArray(reasons);
   if (!list.length) return <p className="muted small">No individual reasons were recorded for this lead.</p>;
   return (
     <ol className="reasons">
       {list.map((r, i) => (
         <li key={`${r.label}-${i}`}>
-          <span className={`reason-cat cat-${r.category || 'other'}`}>{r.category || 'other'}</span>
+          <span className={`reason-cat cat-${r.category || 'other'}`}>{CATEGORY_LABELS[r.category] || r.category || 'other'}</span>
           <div className="reason-text">
             <strong>{r.label || '—'}</strong>
-            {r.detail && <span className="muted"> — {r.detail}</span>}
-            {r.pattern_id && onSelect && (
-              <>
-                {' '}
-                <button type="button" className="link-button" onClick={() => onSelect({ type: 'pattern', id: String(r.pattern_id) })}>
-                  open pattern
-                </button>
-              </>
+            {(r.detail || (r.pattern_id && onSelect)) && (
+              <p className="muted">
+                {r.detail}
+                {r.pattern_id && onSelect && (
+                  <>
+                    {' '}
+                    <button type="button" className="link-button" onClick={() => onSelect({ type: 'pattern', id: String(r.pattern_id) })}>
+                      Open the structure
+                    </button>
+                  </>
+                )}
+              </p>
             )}
           </div>
-          {isNum(r.contribution) && r.contribution > 0 && (
-            <span className="reason-points" title="Risk points this reason adds">+{r.contribution.toFixed(1)}</span>
-          )}
+          {points?.[i] > 0 && <span className="reason-points" title="Risk points this reason adds">+{points[i].toFixed(1)}</span>}
         </li>
       ))}
     </ol>
@@ -156,7 +197,7 @@ export function Detectors({ detectors }) {
             className={`detector-chip${d.flagged ? ' flagged' : ''}`}
             title={`${d.name}: more unusual than ${fmtPct(d.percentile, 1)} of the population${d.flagged ? ' (flagged: top 5%)' : ''}`}
           >
-            <span aria-hidden="true">{d.flagged ? '⚑' : '○'}</span>
+            <Icon name={d.flagged ? 'flag' : 'circle'} size={13} />
             <span>{d.name}</span>
             <strong>{fmtTopPct(d.percentile)}</strong>
             <span className="sr-only">{d.flagged ? 'flagged' : 'not flagged'}</span>
@@ -173,7 +214,8 @@ export function FeatureAttributions({ attributions }) {
   const max = Math.max(...list.map((a) => (isNum(a.contribution) ? a.contribution : 0)), 0.0001);
   return (
     <div className="attributions">
-      <h4>What makes the behaviour unusual <span className="muted small">(share of the anomaly score that disappears when the feature is reset to the median)</span></h4>
+      <h4>What makes the behaviour unusual</h4>
+      <p className="muted small">Contribution: how much of the anomaly score disappears when only this value is set to the typical one.</p>
       <div className="table-wrap">
         <table className="data-table">
           <caption className="sr-only">Feature attributions</caption>
@@ -181,7 +223,7 @@ export function FeatureAttributions({ attributions }) {
             <tr>
               <th scope="col">Feature</th>
               <th scope="col" className="num">Value</th>
-              <th scope="col" className="num">Percentile</th>
+              <th scope="col" className="num" title="How few others have a value this high (or this low)">Rarity</th>
               <th scope="col">Contribution</th>
             </tr>
           </thead>
@@ -190,7 +232,7 @@ export function FeatureAttributions({ attributions }) {
               <tr key={`${a.feature}-${i}`}>
                 <td title={a.feature}>{a.label || a.feature}</td>
                 <td className="num">{isNum(a.value) ? fmtNum(a.value, 4) : String(a.value ?? '—')}</td>
-                <td className="num">{fmtTopPct(a.percentile)}</td>
+                <td className="num nowrap">{a.rarity || '—'}</td>
                 <td>
                   <span className="attr-bar">
                     <span className="attr-track" aria-hidden="true">
@@ -214,12 +256,13 @@ export function FeatureAttributions({ attributions }) {
  */
 export function WhyFlagged({ detail, onSelect, scopeNote, title = 'Why flagged' }) {
   const hasModelOutput = asArray(detail.detectors).length > 0 || asArray(detail.feature_attributions).length > 0;
+  const points = detail.contributions && isNum(detail.risk_score) ? pointsAsShown(detail) : null;
   return (
     <Section title={title}>
-      {detail.contributions && (
-        <ContributionBar contributions={detail.contributions} signals={detail.signals} riskScore={detail.risk_score} />
+      {points && (
+        <ContributionBar contributions={detail.contributions} shown={points.signals} signals={detail.signals} riskScore={detail.risk_score} />
       )}
-      <Reasons reasons={detail.reasons} onSelect={onSelect} />
+      <Reasons reasons={detail.reasons} points={points?.reasons} onSelect={onSelect} />
       {scopeNote && hasModelOutput && <p className="note small">{scopeNote}</p>}
       <Detectors detectors={detail.detectors} />
       <FeatureAttributions attributions={detail.feature_attributions} />
@@ -254,7 +297,7 @@ function graphCaption(focusType, mode, depth) {
     }
     return depth > 1
       ? 'Every transaction this wallet took part in, then the riskiest transactions of the wallets it dealt with. IPs are shown for the wallet’s own transactions.'
-      : 'Every transaction this wallet took part in (the 25 riskiest for a hub), with the IP each one was first seen from.';
+      : 'Every transaction this wallet took part in (the 25 riskiest for a hub), with the IP each one came from.';
   }
   if (focusType === 'transaction') {
     return depth > 1
@@ -262,11 +305,11 @@ function graphCaption(focusType, mode, depth) {
       : 'Inputs, outputs and every IP that announced this transaction: the first sighting and the later relays.';
   }
   if (focusType === 'pattern') {
-    return 'Every transaction of this structure, with its wallets and first-seen IPs. Follow the arrows: the largest flow runs along the top, and a long chain continues on the row below in the opposite direction.';
+    return 'Every transaction of this structure, with its wallets and origin IPs. Follow the arrows: the largest flow runs along the top, and a long chain continues on the row below in the opposite direction.';
   }
   if (focusType === 'cluster') return 'The 30 riskiest wallets of this community and the transactions that connect them.';
   if (focusType === 'actor') return 'The actor’s wallets (the 40 riskiest), their transactions, direct counterparties and the IPs they broadcast from.';
-  if (focusType === 'ip') return 'The 30 riskiest transactions first seen from this IP, with the wallets that spent in them and their largest outputs.';
+  if (focusType === 'ip') return 'The 30 riskiest transactions that came from this IP, with the wallets that spent in them and their largest outputs.';
   return null;
 }
 
@@ -345,8 +388,7 @@ export function KeyValues({ items }) {
   );
 }
 
-/** Every model feature of a lead, for readers who want the raw inputs. */
-/** `labels` maps a feature's column name to its readable name (sent with the detail). */
+/** Every model feature of a lead, for readers who want the raw inputs. `labels` names each column (sent with the detail). */
 export function FeatureList({ features, labels }) {
   const entries = Object.entries(features || {});
   if (!entries.length) return <p className="muted small">No model features were stored for this lead.</p>;
@@ -396,12 +438,47 @@ export function ActorLinkEvidence({ link, onSelect, lead }) {
   );
 }
 
-/** "DE · AS24940 Hetzner Online GmbH" (any part may be missing). */
+/** "DE, AS24940 Hetzner Online GmbH" (any part may be missing). */
 export function Where({ country, asn, org }) {
   const network = fmtAsn(asn, org);
   const parts = [country || null, network !== '—' ? network : null].filter(Boolean);
   if (!parts.length) return <span className="muted">—</span>;
-  return <span className="where" title={parts.join(' · ')}>{parts.join(' · ')}</span>;
+  return <span className="where" title={[country && countryName(country), parts[1]].filter(Boolean).join(', ')}>{parts.join(', ')}</span>;
+}
+
+/**
+ * Pairs of entities that are probably one owner: they broadcast from the same IP and the graph embedding puts them
+ * in almost the same place. Proposed to the investigator, never merged by the platform.
+ */
+export function SuggestedOwners({ pairs, onSelect, manyEntities = false }) {
+  const rows = asArray(pairs);
+  if (!rows.length) return null;
+  return (
+    <div className="stack-tight">
+      <h4>Probably the same owner</h4>
+      <p className="muted small">
+        These entities broadcast from the same IP and the graph embedding places them almost at the same point: they deal with the same
+        parties. The platform does not merge them on this alone. Confirm it from the evidence, or ask the provider of the IP.
+      </p>
+      <DataTable
+        caption="Entities that probably belong to the same owner"
+        maxHeight={260}
+        initialSort={{ key: 'similarity', dir: 'desc' }}
+        columns={[
+          manyEntities && { key: 'mine', label: 'Entity here', sort: (r) => r.entity_id, render: (r) => r.entity_id },
+          { key: 'other', label: 'Other entity', sort: (r) => r.other, render: (r) => <strong>{r.other}</strong> },
+          { key: 'wallet', label: 'Its riskiest wallet', render: (r) => <EntityLink type="wallet" id={r.top_wallet} level={r.risk_level} onSelect={onSelect} head={8} tail={6} copy={false} /> },
+          { key: 'risk', label: 'Risk', sort: (r) => r.risk_score, render: (r) => <RiskBadge score={r.risk_score} level={r.risk_level} compact /> },
+          { key: 'ip', label: 'Shared IP', sort: (r) => r.ip, render: (r) => <IpLink ip={r.ip} onSelect={onSelect} /> },
+          { key: 'crowd', label: 'Entities on it', className: 'num', title: 'How many entities broadcast from this IP: the fewer, the more it means', sort: (r) => r.entities_on_ip, render: (r) => fmtInt(r.entities_on_ip) },
+          { key: 'similarity', label: 'Similarity', className: 'num', title: 'Cosine similarity of the two graph embeddings (1 = same position)', sort: (r) => r.similarity, render: (r) => fmtNum(r.similarity, 3) },
+        ].filter(Boolean)}
+        rows={rows}
+        rowKey={(r) => `${r.entity_id}-${r.other}`}
+        onRowClick={(r) => r.top_wallet && onSelect({ type: 'wallet', id: String(r.top_wallet) })}
+      />
+    </div>
+  );
 }
 
 /** Listening ports with how often each was used; anything but the Bitcoin port is highlighted. */
@@ -410,6 +487,7 @@ export function PortChips({ ports }) {
   if (!list.length) return null;
   return (
     <ul className="chip-row" aria-label="Ports used">
+      <li className="muted small" aria-hidden="true">Ports used</li>
       {list.map((p) => {
         const standard = isStandardPort(p.port);
         return (

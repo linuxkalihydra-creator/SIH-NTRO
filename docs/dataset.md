@@ -9,9 +9,8 @@ row repeats the transaction's blockchain fields (addresses, amounts, fee).
 
 The same transaction therefore appears in several rows, once per relay that was
 captured. Ingestion merges them: one transaction, with its sightings in time
-order. The earliest sighting is the *first-seen relay*, which origin inference
-later uses to decide where the transaction entered the network. A dataset with
-one row per transaction works too.
+order. Origin inference uses that order to decide where the transaction entered
+the network. A dataset with one row per transaction works too.
 
 ## 2. Fields
 
@@ -85,12 +84,18 @@ data-quality panel.
 
 ### GeoIP
 
-`geo_country` and `asn` describe the **source IP**. When an offline database is
-present in `data/geoip/` (DB-IP Lite, downloaded once by
-`scripts/download_geoip.py`, or MaxMind GeoLite2 placed there by hand), every IP
-is resolved locally and the dataset's own columns are ignored. Without a
-database the dataset's columns are used. The overview states which source was
-used.
+`geo_country` and `asn` describe the **source IP**. The open DB-IP Lite
+databases are part of the project (`data/geoip/*.mmdb.xz`), so every IP is
+resolved locally from the first run and the dataset's own columns are ignored.
+`scripts/download_geoip.py` fetches a newer edition, and MaxMind GeoLite2 files
+placed in `data/geoip/` are used as well. Only when no database can be read are
+the dataset's columns used. The overview states which source was used, and
+
+```bash
+uv run python -m backend.enrichment.geoip 8.8.8.8
+```
+
+names the databases and looks an address up.
 
 ## 3. The synthetic capture
 
@@ -113,7 +118,7 @@ economy (users, victims, mules, rounds), not just the row count.
 | 1,500 users | Own a few addresses, pay merchants, each other and exchanges, send change to new addresses. 6% are privacy users on 3 to 6 IPs, partly in anonymising networks, with 25% non-standard ports |
 | 4 exchanges | A deposit address per customer, swept together into a hot wallet; batched withdrawals |
 | 14 merchants | Receive payments and consolidate them |
-| CoinJoin coordinator | 28 equal-denomination mixing rounds among users |
+| CoinJoin coordinator | 28 equal-denomination mixing rounds among users. The ransomware groups run 6 more of their own |
 | Darknet vendor | Broadcasts from 26 IPs in 26 different networks, 35% non-standard ports. Cashes out at exchanges and through 3 mules, and keeps moving funds to new addresses of its own |
 | 2 ransomware groups | 40 victims each pay a collection address. The group consolidates, then launders through two peeling chains (12 to 24 hops), a fan-out/fan-in layering structure and CoinJoins. Mules forward within minutes to exchanges |
 
@@ -127,8 +132,9 @@ Two details keep the task honest:
 
 ### The network layer
 
-- IPs come from 64 fixed public /24 networks, split into residential,
-  datacenter and anonymising ranges, so a real GeoIP database resolves them.
+- IPs come from 64 well-known public /24 networks in 24 countries (40 home and
+  mobile, 12 cloud, 12 mostly rented by VPN providers), so a real GeoIP database
+  resolves them.
 - Each transaction is announced by its creator to one to three peers, which
   relay it a few seconds later. Each announcement is a row.
 - The capture is imperfect on purpose: for 6% of transactions the creator's
@@ -156,6 +162,13 @@ Two details keep the task honest:
 `data/mock_uploads/bitcoin_transactions.csv` is a second sample (10,000
 independently drawn transactions, one row each, no ground truth) for trying an
 upload of a file that has one sighting per transaction.
+
+### A second generator
+
+`scripts/stress_test.py` makes captures the detectors were not developed
+against: random traffic with planted structures and honest look-alikes, without
+any code shared with the generator above. `--write data/stress` keeps them as
+CSV files with their ground truth, ready to upload.
 
 ### Using your own data
 

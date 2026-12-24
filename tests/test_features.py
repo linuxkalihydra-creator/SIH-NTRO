@@ -107,3 +107,12 @@ def test_transaction_features_include_how_the_transaction_travelled():
     assert set(TRANSACTION_MODEL_FEATURES) <= set(frame.columns)
     assert row["relay_count"] == 2 and row["propagation_seconds"] == 2.5 and row["origin_confidence"] > 0.6
     assert row["fresh_output_ratio"] == 1.0 and row["nonstandard_port"] == 0
+
+
+def test_an_ip_is_shared_by_owners_not_by_addresses():
+    """A merchant sweeping forty of its own receipts is one user of its IP, not forty."""
+    sweep = _record("sweep", "2024-01-01T00:00:00+00:00", [f"till_{i}" for i in range(40)], ["safe"], [0.1] * 40, [3.99])
+    flows = build_flow_index([sweep])
+    network = build_network_correlation(flows)
+    one_owner = build_transaction_features(flows, network, {f"till_{i}": "merchant" for i in range(40)}).set_index("txid").loc["sweep"]
+    assert one_owner["ip_wallet_count"] == 40 and one_owner["ip_owner_count"] == 1

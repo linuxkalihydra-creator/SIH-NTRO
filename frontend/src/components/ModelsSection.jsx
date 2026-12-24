@@ -1,16 +1,18 @@
 /** Every model behind the scores, grouped by what it is for, and how well detection did when labels exist. */
 
-import { Collapsible, Stat } from './common.jsx';
-import { asArray, fmtInt, fmtNum, fmtPct, fmtSeconds, isNum, patternLabel } from '../lib/format.js';
+import { Collapsible } from './common.jsx';
+import { asArray, fmtInt, fmtPct, fmtSeconds, isNum, patternLabel } from '../lib/format.js';
 
 const FAMILIES = [
   ['anomaly detection', 'Anomaly detection', 'Unsupervised detectors that learn what normal behaviour looks like; each runs on actors and on transactions.'],
   ['entity clustering', 'Entity resolution', 'From addresses to owners (entities), to operators (actors), to trading communities.'],
-  ['pattern detection', 'Pattern detection', 'Searches of the transaction flow for the shapes that laundering leaves behind.'],
+  ['pattern detection', 'Structure detection', 'Searches of the transaction flow for the shapes that laundering leaves behind.'],
   ['network correlation', 'Network correlation', 'Ties each transaction to the IP that most likely created it.'],
   ['risk propagation', 'Risk propagation', 'Carries evidence along the flow of funds and across shared infrastructure.'],
-  ['risk scoring', 'Risk scoring', 'Fuses the anomaly, pattern, taint and network signals into one explainable score.'],
+  ['risk scoring', 'Risk scoring', 'Fuses the anomaly, structure, taint and network signals into one explainable score.'],
 ];
+
+const STAGES = { ingest: 'reading the file', enrich: 'locating the IPs', analyse: 'the analysis', graph: 'writing to Neo4j', outputs: 'writing the exports', save: 'storing the results' };
 
 function KeyFigures({ items }) {
   const rows = items.filter((item) => item && item[1] !== null && item[1] !== undefined);
@@ -80,74 +82,94 @@ function Meter({ value }) {
   );
 }
 
+const GROUPS = { illicit: 'illicit', ordinary: 'ordinary', other: 'counts neither way' };
+
+/** What the labels say against what the analysis found: how many labelled transactions lead the investigator to a finding. */
+function LabelTable({ rows }) {
+  return (
+    <div className="table-wrap">
+      <table className="data-table">
+        <caption className="sr-only">Labelled transactions, and how many of them lead to a finding</caption>
+        <thead>
+          <tr>
+            <th scope="col">Label in the file</th>
+            <th scope="col">Meaning</th>
+            <th scope="col" className="num">Transactions</th>
+            <th scope="col" className="num" title="The transaction itself is rated HIGH or CRITICAL">Flagged</th>
+            <th scope="col" title="The transaction, or a wallet that takes part in it, is rated HIGH or CRITICAL">Lead to a finding</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row) => (
+            <tr key={row.label}>
+              <th scope="row"><code>{row.label}</code></th>
+              <td>{GROUPS[row.group] || row.group}</td>
+              <td className="num">{fmtInt(row.transactions)}</td>
+              <td className="num">{fmtPct(row.flagged / row.transactions, 1)}</td>
+              <td><Meter value={row.reached / row.transactions} /></td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function DetectorTable({ detectors }) {
+  return (
+    <div className="table-wrap">
+      <table className="data-table">
+        <caption className="sr-only">Precision and recall of each structure detector against the labels</caption>
+        <thead>
+          <tr>
+            <th scope="col">Structure detector</th>
+            <th scope="col" title="Share of the detector’s transactions that carry the label">Precision</th>
+            <th scope="col" title="Share of the labelled transactions that the detector found">Recall</th>
+          </tr>
+        </thead>
+        <tbody>
+          {detectors.map((d) => (
+            <tr key={`${d.label}-${d.detector}`}>
+              <th scope="row" title={`Compared with the label ${d.label}`}>{patternLabel(d.detector)}</th>
+              <td><Meter value={d.precision} /></td>
+              <td><Meter value={d.recall} /></td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+/** "305 of 305 transactions labelled illicit": the figure that sums up the evaluation. */
+function reachText(illicit) {
+  return `${fmtInt(illicit.reached)} of ${fmtInt(illicit.transactions)} transactions labelled illicit`;
+}
+
 function Evaluation({ evaluation }) {
+  const { illicit, ordinary } = evaluation;
   const detectors = asArray(evaluation.detectors);
+  const labels = asArray(evaluation.labels);
   if (!evaluation.labels_available) {
     return (
       <p className="muted small">
         {evaluation.notes || 'The dataset carries no behaviour labels, so detection quality cannot be measured.'}
-        {' '}Upload a dataset with a <code>behavior_type</code> column to see AUC, precision and recall here.
+        {' '}Upload a dataset with a <code>behavior_type</code> column to see how the findings compare with it.
       </p>
     );
   }
-  const lift = isNum(evaluation.transaction_auc) && isNum(evaluation.transaction_anomaly_only_auc)
-    ? evaluation.transaction_auc - evaluation.transaction_anomaly_only_auc
-    : null;
   return (
     <>
-      <div className="stat-row">
-        <Stat
-          label="Fused score AUC"
-          value={isNum(evaluation.transaction_auc) ? fmtNum(evaluation.transaction_auc, 3) : '—'}
-          sub="ranking illicit above licit transactions"
-          title="Area under the ROC curve of the transaction risk score against the labels (1.0 is perfect, 0.5 is chance)"
-        />
-        <Stat
-          label="Anomaly-only AUC"
-          value={isNum(evaluation.transaction_anomaly_only_auc) ? fmtNum(evaluation.transaction_anomaly_only_auc, 3) : '—'}
-          sub={lift !== null ? `fusion adds ${lift >= 0 ? '+' : ''}${fmtNum(lift, 3)}` : 'the anomaly ensemble alone'}
-          title="The same measure using only the anomaly ensemble: what pattern, taint and network evidence add on top"
-        />
-        <Stat
-          label="Precision at HIGH"
-          value={isNum(evaluation.high_risk_precision) ? fmtPct(evaluation.high_risk_precision, 1) : '—'}
-          sub={`of ${fmtInt(evaluation.high_risk_transactions)} HIGH or CRITICAL transactions`}
-          title="Share of HIGH or CRITICAL transactions that are labelled illicit"
-        />
-        <Stat
-          label="Illicit recall at HIGH"
-          value={isNum(evaluation.illicit_recall_at_high) ? fmtPct(evaluation.illicit_recall_at_high, 1) : '—'}
-          sub="of labelled illicit transactions"
-          title="Share of labelled illicit transactions that are scored HIGH or CRITICAL"
-        />
-      </div>
-      {detectors.length > 0 && (
-        <div className="table-wrap eval-table">
-          <table className="data-table">
-            <caption className="sr-only">Precision and recall of each pattern detector against the labels</caption>
-            <thead>
-              <tr>
-                <th scope="col">Pattern detector</th>
-                <th scope="col">Label in the data</th>
-                <th scope="col" title="Share of the detector’s transactions that carry the label">Precision</th>
-                <th scope="col" title="Share of labelled transactions the detector found">Recall</th>
-                <th scope="col" className="num" title="Labelled transactions">Labelled</th>
-              </tr>
-            </thead>
-            <tbody>
-              {detectors.map((d, i) => (
-                <tr key={`${d.label}-${d.detector}-${i}`}>
-                  <th scope="row">{patternLabel(d.detector)}</th>
-                  <td><code>{d.label}</code></td>
-                  <td><Meter value={d.precision} /></td>
-                  <td><Meter value={d.recall} /></td>
-                  <td className="num">{fmtInt(d.support)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+      {illicit?.transactions > 0 && (
+        <p>
+          <strong>{reachText(illicit)}</strong> lead to a finding at HIGH or above: the transaction itself, or a wallet that takes part in it.
+          {ordinary?.transactions > 0 && ` So do ${fmtInt(ordinary.reached)} of the ${fmtInt(ordinary.transactions)} ordinary ones (${fmtPct(ordinary.reached / ordinary.transactions, 1)}).`}
+        </p>
       )}
+      <div className="eval-tables">
+        {labels.length > 0 && <LabelTable rows={labels} />}
+        {detectors.length > 0 && <DetectorTable detectors={detectors} />}
+      </div>
       {evaluation.notes && <p className="muted small">{evaluation.notes}</p>}
     </>
   );
@@ -168,14 +190,14 @@ export default function ModelsSection({ overview, open, onToggle }) {
     .filter((family) => family.models.length > 0);
   const orphans = models.filter((model) => !model.family);
   const stages = overview.stage_seconds && typeof overview.stage_seconds === 'object'
-    ? Object.entries(overview.stage_seconds).filter(([, seconds]) => isNum(seconds))
+    ? Object.entries(overview.stage_seconds).filter(([, seconds]) => isNum(seconds) && seconds >= 0.005)
     : [];
 
   const hint = [
     `${models.length} model${models.length === 1 ? '' : 's'} in ${families.length} famil${families.length === 1 ? 'y' : 'ies'}`,
-    evaluation.labels_available && isNum(evaluation.transaction_auc) ? `AUC ${fmtNum(evaluation.transaction_auc, 3)} against labels` : null,
-    !evaluation.labels_available ? 'no labels to evaluate against' : null,
-  ].filter(Boolean).join(' · ');
+    evaluation.illicit?.transactions > 0 ? `${reachText(evaluation.illicit)} lead to a finding` : null,
+    !evaluation.labels_available ? 'no labels to test against' : null,
+  ].filter(Boolean).join(', ');
 
   const extras = {
     'entity clustering': (
@@ -209,8 +231,10 @@ export default function ModelsSection({ overview, open, onToggle }) {
         items={[
           ['Network sightings', isNum(network.observations) ? fmtInt(network.observations) : null],
           ['Transactions seen more than once', isNum(network.multi_observed_transactions) ? fmtInt(network.multi_observed_transactions) : null],
-          ['Attributed to their first-seen IP', isNum(network.attributed_transactions)
+          ['Attributed to an origin IP', isNum(network.attributed_transactions)
             ? `${fmtInt(network.attributed_transactions)}${isNum(network.attributed_share) ? ` (${fmtPct(network.attributed_share, 1)})` : ''}` : null],
+          ['Origin heard late, recognised by its operator', network.revised_origins > 0 ? fmtInt(network.revised_origins) : null,
+            'Somebody else’s relay was logged first, but a later sighting came from an IP the operator of the wallet is known to use'],
           ['Mean origin confidence', isNum(network.mean_origin_confidence) ? fmtPct(network.mean_origin_confidence) : null],
           ['Relay nodes identified', isNum(network.relay_nodes) ? fmtInt(network.relay_nodes) : null,
             'IPs that mostly pass on transactions first seen elsewhere; what they announce first is not attributed'],
@@ -230,7 +254,7 @@ export default function ModelsSection({ overview, open, onToggle }) {
   };
 
   return (
-    <Collapsible id="models" title="Models & evaluation" hint={hint} open={open} onToggle={onToggle}>
+    <Collapsible id="models" title="Models and evaluation" hint={hint} open={open} onToggle={onToggle}>
       {models.length === 0 ? (
         <p className="muted small">No model information was stored with this analysis.</p>
       ) : (
@@ -257,12 +281,7 @@ export default function ModelsSection({ overview, open, onToggle }) {
         <Evaluation evaluation={evaluation} />
       </section>
 
-      {stages.length > 0 && (
-        <p className="muted small">
-          Pipeline run: {stages.map(([stage, seconds]) => `${stage} ${fmtSeconds(seconds)}`).join(' · ')}
-          {isNum(overview.processing_seconds) && <> · total {fmtSeconds(overview.processing_seconds)}</>}
-        </p>
-      )}
+      {stages.length > 0 && <p className="muted small">Time taken: {stages.map(([stage, seconds]) => `${STAGES[stage] || stage} ${fmtSeconds(seconds)}`).join(', ')}.</p>}
     </Collapsible>
   );
 }

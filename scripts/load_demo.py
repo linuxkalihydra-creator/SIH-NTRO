@@ -13,6 +13,7 @@ import argparse
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,6 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from backend.ingestion.dataset_store import DatasetStore  # noqa: E402
+from backend.pipeline.investigation import SNAPSHOT_VERSION  # noqa: E402
 from backend.pipeline.orchestrator import AnalysisOrchestrator  # noqa: E402
 from scripts.run_analysis import read_seeds  # noqa: E402
 
@@ -36,12 +38,17 @@ def main() -> None:
 
     store = DatasetStore(os.getenv("DATASET_STORE_DIR", "data/raw/uploads"))
     source = Path(args.input)
+    metadata = None
     if not args.force:
         for known in store.list():
             if known.get("filename") == source.name and known.get("analysis_status") == "completed" and known.get("size_bytes") == source.stat().st_size:
+                if (store.load_snapshot(known["dataset_id"]) or {}).get("version") != SNAPSHOT_VERSION:
+                    print(f"The stored analysis of {source.name} was made by another version; analysing it again.")
+                    metadata = known
+                    break
                 print(f"{source.name} is already analysed as {known['dataset_id']}; use --force to analyse it again.")
                 return
-    metadata = store.register_file(source)
+    metadata = metadata or store.register_file(source)
     dataset_id = metadata["dataset_id"]
     seeds = read_seeds(args.seeds) if args.seeds and Path(args.seeds).exists() else []
     store.update(dataset_id, status="analyzing", analysis_status="running")
@@ -51,13 +58,16 @@ def main() -> None:
     except Exception as exc:
         store.update(dataset_id, status="failed", analysis_status="failed", error_message=str(exc))
         raise
+    mark = time.perf_counter()
     store.save_snapshot(dataset_id, result.investigation.to_snapshot())
+    saving = time.perf_counter() - mark
     store.update(dataset_id, status="ready", analysis_status="completed", record_count=len(result.records), error_message=None, analyzed_at=store._now(),
-                 processing_seconds=round(result.processing_duration, 2), stage_seconds=result.stage_seconds, graph_available=result.graph_available,
+                 processing_seconds=round(result.processing_duration + saving, 2), stage_seconds={**result.stage_seconds, "save": round(saving, 2)},
+                 graph_available=result.graph_available,
                  rows=result.ingestion_statistics.get("rows"))
     risk = result.overview["risk_distribution"]
     print(f"Loaded {source.name} as {dataset_id}: {len(result.records):,} transactions, {risk['CRITICAL'] + risk['HIGH']} wallets at HIGH or above, "
-          f"{len(seeds)} seeds, {result.processing_duration:.1f}s.")
+          f"{len(seeds)} seeds, {result.processing_duration + saving:.1f}s.")
 
 
 if __name__ == "__main__":

@@ -5,10 +5,13 @@ form the structure, what role each wallet plays, how strong the evidence is (0-1
 and why, in words an investigator can check against the raw transactions.
 
 * **CoinJoin** - many inputs and outputs with several outputs of exactly the same value.
+  Rounds of three or four people are accepted only when the amounts prove it: every
+  input must equal the shared value plus one participant's own change.
 * **Peeling chain** - a large balance repeatedly split into a small "peel" and a
   large remainder that moves to a fresh address and is peeled again. Strength
   grows with the number of hops and with speed: a wallet that pays a few bills over
-  a week produces the same shape, but slowly.
+  a week produces the same shape, but slowly. Three hops are enough when they follow
+  each other within hours; a slow chain has to be much longer to count.
 * **Layering** - funds fanned out to fresh addresses, each of which forwards
   nearly everything it holds, reconverging on one address that ends up with most
   of the original value. A hop only counts when the branch's own funds make up the
@@ -34,6 +37,12 @@ from typing import Any
 from backend.correlation.flows import FlowIndex, Tx
 
 HOUR = 3600.0
+# Weakest peeling chain worth reporting. Innocent look-alikes (a person paying bills and keeping the change) move about once
+# a day; at this value a three-hop chain has to move within about four hours per hop and a five-hop chain within a day.
+MIN_CHAIN_STRENGTH = 0.35
+# This many wallets forwarding to one address for unrelated payers may just as well be a payment processor (see discount_collections).
+COLLECTION_SIZE = 5
+COLLECTION_DISCOUNT = 0.5
 
 
 @dataclass
@@ -74,15 +83,52 @@ def _short(value: str) -> str:
 
 
 # ── CoinJoin ────────────────────────────────────────────────────────────────
+def _is_small_round(tx: Tx, value: float, equal: int, dust: float = 0.05, slack: float = 0.005) -> bool:
+    """A CoinJoin of three or four people, proven by its amounts.
+
+    Paying three people the same amount also gives three equal outputs, so the shape alone is not enough
+    for a small transaction. In a CoinJoin every participant brings one input that covers the shared value
+    and takes its own surplus back: each input must match "shared value + one other output" (up to the fee),
+    or exceed the shared value by no more than ``dust`` of it, and no output may be left unexplained.
+    """
+    if not 3 <= len(tx.inputs) == equal == len(set(tx.input_addresses)):
+        return False
+    change = sorted(amount for _, amount in tx.outputs if round(amount, 8) != value)
+    tolerance = tx.fee + slack * value + 1e-8
+    for _, amount in sorted(tx.inputs, key=lambda item: item[1]):
+        surplus = amount - value
+        if surplus < -1e-8:
+            return False  # nobody can take out more than they brought
+        match = next((index for index, left in enumerate(change) if -1e-8 <= surplus - left <= tolerance), None)
+        if match is not None:
+            change.pop(match)
+        elif surplus > dust * value:
+            return False
+    return not change
+
+
 def is_coinjoin(tx: Tx, min_inputs: int = 5, min_equal: int = 3) -> tuple[bool, float, int]:
     """Return (is CoinJoin, equal output value, number of equal outputs)."""
-    if len(tx.inputs) < min_inputs or len(tx.outputs) < min_inputs:
+    if len(tx.inputs) < 3 or len(tx.outputs) < 3:
         return False, 0.0, 0
     counts = Counter(round(amount, 8) for _, amount in tx.outputs)
     value, equal = counts.most_common(1)[0]
+    if equal < min_equal or value <= 0:
+        return False, 0.0, 0
+    if len(tx.inputs) < min_inputs or len(tx.outputs) < min_inputs:
+        return _is_small_round(tx, value, equal), value, equal
     distinct_inputs = len(set(tx.input_addresses))
-    ok = equal >= min_equal and equal >= 0.3 * len(tx.outputs) and distinct_inputs >= equal and value > 0
-    return ok, value, equal
+    if equal < 0.3 * len(tx.outputs) or distinct_inputs < equal:
+        return False, value, equal
+    # Whatever is not an equal share is some participant's change, so there cannot be more of it than inputs (an exchange
+    # paying out a batch has far more). A lone change output next to many equal ones is how one payer's payroll looks:
+    # then every participant must at least have brought enough for their own share.
+    others = len(tx.outputs) - equal
+    if others > distinct_inputs:
+        return False, value, equal
+    if 0 < others < equal / 2 and sum(amount >= value for _, amount in tx.inputs) < equal:
+        return False, value, equal
+    return True, value, equal
 
 
 def detect_coinjoins(flows: FlowIndex) -> list[Pattern]:
@@ -125,7 +171,13 @@ def chain_speed_factor(median_gap_minutes: float) -> float:
     return max(0.3, 1.0 - 0.7 * math.log(hours) / math.log(72))
 
 
-def detect_peeling_chains(flows: FlowIndex, coinjoins: set[str], min_hops: int = 5, max_gap_hours: float = 72.0) -> list[Pattern]:
+def chain_length_factor(hops: int) -> float:
+    """0.46 for three hops, 0.61 for four, 0.71 for five, 0.94 for ten: every further peel makes chance less likely."""
+    return 1 - math.exp(-(hops - 1) / 3.2)
+
+
+def detect_peeling_chains(flows: FlowIndex, coinjoins: set[str], min_hops: int = 3, max_gap_hours: float = 72.0,
+                          min_strength: float = MIN_CHAIN_STRENGTH) -> list[Pattern]:
     steps: dict[int, tuple[str, float, str, float]] = {}
     for tx in flows.txs:
         split = _peel_split(flows, tx, coinjoins)
@@ -135,7 +187,7 @@ def detect_peeling_chains(flows: FlowIndex, coinjoins: set[str], min_hops: int =
     has_predecessor: set[int] = set()
     for index, (remainder, _, _, _) in steps.items():
         tx = flows.txs[index]
-        nxt = flows.next_spend(remainder, tx.ts)
+        nxt = flows.next_spend(remainder, tx)
         if nxt is not None and nxt.index in steps and nxt.ts - tx.ts <= max_gap_hours * HOUR and remainder in nxt.input_addresses:
             successor[index] = nxt.index
             has_predecessor.add(nxt.index)
@@ -149,6 +201,11 @@ def detect_peeling_chains(flows: FlowIndex, coinjoins: set[str], min_hops: int =
         if len(chain) < min_hops:
             continue
         txs = [flows.txs[index] for index in chain]
+        gaps = [(b.ts - a.ts) / 60 for a, b in zip(txs, txs[1:])]
+        median_gap = median(gaps) if gaps else 0.0
+        strength = chain_length_factor(len(chain)) * chain_speed_factor(median_gap)
+        if strength < min_strength:  # short and slow: how anyone who pays a few bills from one coin looks
+            continue
         roles: dict[str, str] = {}
         peeled = 0.0
         recipients = []
@@ -162,12 +219,9 @@ def detect_peeling_chains(flows: FlowIndex, coinjoins: set[str], min_hops: int =
         # The last remainder is where the bulk ended up. Nothing shows it is still the chain's owner
         # (it may be an exchange deposit), so it is flagged but not treated as a hop.
         roles.setdefault(steps[chain[-1]][0], "chain_exit")
-        gaps = [(b.ts - a.ts) / 60 for a, b in zip(txs, txs[1:])]
-        median_gap = median(gaps) if gaps else 0.0
-        length_factor = 1 - math.exp(-(len(chain) - 2) / 4)
         start_value = txs[0].total_in
         patterns.append(Pattern(
-            pattern_id=f"peeling-{len(patterns) + 1}", type="peeling_chain", strength=length_factor * chain_speed_factor(median_gap),
+            pattern_id=f"peeling-{len(patterns) + 1}", type="peeling_chain", strength=strength,
             txids=[tx.txid for tx in txs], roles=roles,
             summary=f"Peeling chain: {len(chain)} hops peel {peeled:.4f} of {start_value:.4f} BTC to {len(set(recipients))} recipients",
             start_ts=txs[0].ts, end_ts=txs[-1].ts, total_value=start_value,
@@ -193,9 +247,9 @@ def detect_layering(flows: FlowIndex, coinjoins: set[str], min_branches: int = 3
         # Each branch is followed while it keeps forwarding its own funds: (hop, from, to, forwarded value).
         branches: list[list[tuple[Tx, str, str, float]]] = []
         for address, amount in fresh:
-            current, value, steps = address, amount, []
+            current, value, hop, steps = address, amount, tx, []
             for _ in range(max_hops):
-                nxt = flows.next_spend(current, tx.ts)
+                nxt = flows.next_spend(current, hop)
                 if nxt is None or nxt.ts - tx.ts > window_hours * HOUR or nxt.txid in coinjoins:
                     break
                 own = sum(spent for spender, spent in nxt.inputs if spender == current)
@@ -208,7 +262,7 @@ def detect_layering(flows: FlowIndex, coinjoins: set[str], min_branches: int = 3
                 if forwarded < min_forward * value:  # an intermediate passes the funds on, it does not spend them
                     break
                 steps.append((nxt, current, target, forwarded))
-                current, value = target, forwarded
+                current, value, hop = target, forwarded, nxt
             if steps:
                 branches.append(steps)
         # The sink is where the most branches meet; among equals, the address they reach first
@@ -251,14 +305,14 @@ def detect_layering(flows: FlowIndex, coinjoins: set[str], min_branches: int = 3
             continue
         roles[sink] = "layering_sink"
         legs.append(sink)
-        last_ts = max(item.ts for item in member_txs)
-        exit_tx = flows.next_spend(sink, last_ts)
-        if exit_tx is not None and exit_tx.ts - last_ts <= window_hours * HOUR and exit_tx.txid not in coinjoins:
+        last = max(member_txs, key=lambda item: item.index)
+        exit_tx = flows.next_spend(sink, last)
+        if exit_tx is not None and exit_tx.ts - last.ts <= window_hours * HOUR and exit_tx.txid not in coinjoins:
             member_txs.append(exit_tx)  # where the reassembled funds go next: usually the cash-out
             onward = [(target, amount) for target, amount in exit_tx.outputs if target != sink]
             if onward:
                 roles.setdefault(max(onward, key=lambda item: item[1])[0], "layering_exit")
-        txids = list(dict.fromkeys(item.txid for item in sorted(member_txs, key=lambda item: item.ts)))
+        txids = list(dict.fromkeys(item.txid for item in sorted(member_txs, key=lambda item: item.index)))
         used.update(txids)
         strength = min(1.0, converged / 5) ** 0.5 * (0.5 + 0.5 * conservation)
         end_ts = max(item.ts for item in member_txs)
@@ -284,7 +338,7 @@ def detect_rapid_passthrough(flows: FlowIndex, coinjoins: set[str], max_minutes:
             if received_tx.txid in coinjoins:
                 continue
             amount = sum(value for output, value in received_tx.outputs if output == address)
-            spend = flows.next_spend(address, received_tx.ts)
+            spend = flows.next_spend(address, received_tx)
             if spend is None or spend.index == index or spend.txid in coinjoins or amount <= 0:
                 continue
             minutes = (spend.ts - received_tx.ts) / 60
@@ -326,6 +380,44 @@ def detect_rapid_passthrough(flows: FlowIndex, coinjoins: set[str], max_minutes:
     return patterns
 
 
+def discount_collections(patterns: list[Pattern], flows: FlowIndex, operator_of: dict[str, str]) -> int:
+    """Halve the strength of pass-through wallets that may simply be a payment processor's invoice addresses.
+
+    A processor gives every invoice its own address and sends what arrives on to the merchant's account within
+    minutes. So does a collection point for money mules; from the outside only the payers tell them apart. When
+    ``COLLECTION_SIZE`` or more pass-through wallets feed one address, each paid by a different operator, and those
+    payers are not part of a chain or layering structure, both readings are possible: the finding stays, says so,
+    and counts half. Run it once operators are known (``operator_of``: address -> actor), because one criminal
+    paying many mules from many addresses looks like many payers until then. Returns how many were discounted.
+    """
+    launderers = {address for pattern in patterns if pattern.type in ("peeling_chain", "layering")
+                  for address, role in pattern.roles.items() if role in HOP_ROLES}
+    feeding: dict[str, list[tuple[Pattern, frozenset[str]]]] = defaultdict(list)
+    for pattern in patterns:
+        if pattern.type != "rapid_passthrough":
+            continue
+        wallet = next(address for address, role in pattern.roles.items() if role == "pass_through")
+        part_of = set(pattern.txids)
+        payers = {payer for index in flows.received.get(wallet, ()) if flows.txs[index].txid in part_of for payer in flows.txs[index].input_addresses}
+        if payers & launderers:
+            continue
+        for target in (address for address, role in pattern.roles.items() if role == "pass_through_recipient"):
+            feeding[target].append((pattern, frozenset(operator_of.get(payer, payer) for payer in payers)))
+    discounted = 0
+    for target, group in feeding.items():
+        if len(group) < COLLECTION_SIZE or len({payers for _, payers in group}) < 0.8 * len(group):
+            continue
+        for pattern, _ in group:
+            if "collector" in pattern.details:
+                continue
+            pattern.strength *= COLLECTION_DISCOUNT
+            pattern.details.update(collector=target, collector_feeders=len(group))
+            pattern.summary += (f". It is one of {len(group)} addresses that forward to {_short(target)} for unrelated payers: "
+                                "automated payment processing, or a collection point")
+            discounted += 1
+    return discounted
+
+
 # Weight of each role in the wallet's pattern signal. Wallets that move the money count
 # (almost) fully; recipients and CoinJoin participants may be unwitting or privacy-minded.
 ROLE_WEIGHTS = {
@@ -351,11 +443,18 @@ TYPE_WEIGHTS = {"peeling_chain": 1.0, "layering": 1.0, "rapid_passthrough": 0.8,
 
 
 def detect_all(flows: FlowIndex) -> list[Pattern]:
+    """Every structure in the capture. Each is numbered by the position of its earliest transaction, so it keeps its name while a monitored capture grows."""
     coinjoins = detect_coinjoins(flows)
     coinjoin_txids = {pattern.txids[0] for pattern in coinjoins}
-    return (detect_peeling_chains(flows, coinjoin_txids) + detect_layering(flows, coinjoin_txids)
-            + detect_rapid_passthrough(flows, coinjoin_txids) + coinjoins)
+    found = (detect_peeling_chains(flows, coinjoin_txids) + detect_layering(flows, coinjoin_txids)
+             + detect_rapid_passthrough(flows, coinjoin_txids) + coinjoins)
+    names: Counter = Counter()
+    for pattern in found:
+        name = f"{pattern.pattern_id.rpartition('-')[0]}-{min(flows.by_txid[txid] for txid in pattern.txids) + 1}"
+        names[name] += 1  # one payment can start two pass-throughs: the second becomes passthrough-7.2
+        pattern.pattern_id = name if names[name] == 1 else f"{name}.{names[name]}"
+    return found
 
 
-__all__ = ["Pattern", "is_coinjoin", "detect_coinjoins", "detect_peeling_chains", "detect_layering", "detect_rapid_passthrough", "detect_all",
-           "chain_speed_factor", "ROLE_WEIGHTS", "HOP_ROLES", "TYPE_WEIGHTS"]
+__all__ = ["Pattern", "is_coinjoin", "detect_coinjoins", "detect_peeling_chains", "detect_layering", "detect_rapid_passthrough", "discount_collections", "detect_all",
+           "chain_length_factor", "chain_speed_factor", "MIN_CHAIN_STRENGTH", "COLLECTION_SIZE", "ROLE_WEIGHTS", "HOP_ROLES", "TYPE_WEIGHTS"]

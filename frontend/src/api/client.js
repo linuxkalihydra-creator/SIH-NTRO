@@ -66,6 +66,9 @@ export function uploadDataset(file, signal) {
   return body(http.post('/datasets/upload', form, { signal, timeout: UPLOAD_TIMEOUT_MS }));
 }
 
+/** Adds the synthetic capture that comes with the program; answers with its metadata and `seed_wallets`. */
+export const addExample = (signal) => body(http.post('/datasets/example', null, { signal }));
+
 export const deleteDataset = (datasetId, signal) => body(http.delete(`/datasets/${enc(datasetId)}`, { signal }));
 
 /** Starts the analysis in the background; poll `getProgress` until it stops running. */
@@ -134,12 +137,35 @@ export const getGraph = (datasetId, { focusType, focusId, depth, mode } = {}, si
     signal,
   }));
 
+// ── Live monitoring ───────────────────────────────────────────────────────
+/** `{inbox, active}`: the folder that can be watched, and the status of the monitor that is running, if any. */
+export const getMonitors = (signal) => body(http.get('/monitor', { signal }));
+
+/** Status of one live dataset, also after its monitoring has ended. */
+export const getMonitor = (datasetId, signal) => body(http.get(`/monitor/${enc(datasetId)}`, { signal }));
+
+/** options: {mode: 'replay'|'folder', dataset_id?, seed_wallets?, threshold?, history?, batches?, interval_seconds?} */
+export const startMonitor = (options, signal) => body(http.post('/monitor', options, { signal, timeout: LONG_TIMEOUT_MS }));
+
+/** Resolves when the analysis that is running has finished. */
+export const stopMonitor = (datasetId, signal) => body(http.post(`/monitor/${enc(datasetId)}/stop`, null, { signal, timeout: LONG_TIMEOUT_MS }));
+
+/** Alerts of a live dataset, newest arrival first. */
+export const getMonitorAlerts = (datasetId, { limit = 300 } = {}, signal) =>
+  body(http.get(`/monitor/${enc(datasetId)}/alerts`, { params: { limit }, signal }));
+
+export const monitorAlertsUrl = (datasetId) => `${API_BASE_URL}/monitor/${enc(datasetId)}/alerts.csv`;
+
 // ── Downloads (plain links: the browser saves the response) ───────────────
 export const EXPORT_KINDS = ['wallets', 'transactions', 'actors', 'ips', 'patterns'];
 
 /** Ranked leads of one kind as a spreadsheet. */
 export const exportUrl = (datasetId, kind, limit = 5000) =>
   `${API_BASE_URL}/export/${enc(kind)}.csv?dataset_id=${enc(datasetId)}&limit=${limit}`;
+
+/** Printable case report on the riskiest actors, or on one of them. */
+export const caseReportUrl = (datasetId, { leads = 10, actorId } = {}) =>
+  `${API_BASE_URL}/report/case.html?dataset_id=${enc(datasetId)}${actorId ? `&actor_id=${enc(actorId)}` : `&leads=${leads}`}`;
 
 /** Markdown evidence sheet for one wallet | transaction | actor | ip lead. */
 export const reportUrl = (datasetId, kind, id) =>

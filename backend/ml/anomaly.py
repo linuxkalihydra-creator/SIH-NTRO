@@ -11,9 +11,20 @@ Three detectors with different inductive biases score every row:
   It is parameter-free and its per-feature terms are directly interpretable.
 
 Each detector's raw score is robust-standardised (median / IQR on the training
-rows). The ensemble score is the percentile of their mean, so a row that one
-detector finds extremely unusual still ranks high, and ``agreement`` is the share
-of detectors that place the row in their own top ``contamination`` fraction.
+rows; the reconstruction error on a log scale, so that a few hopeless rows do not
+drown out the other two detectors). The ensemble score is the percentile of their
+mean, so a row that one detector finds extremely unusual still ranks high, and
+``agreement`` is the share of detectors that place the row in their own top
+``contamination`` fraction.
+
+**One number off the scale.** The three detectors judge all features together, so a
+transfer thousands of times larger than usual but ordinary in every other respect is
+diluted: it ranks among the odd rows without standing out. A percentile cannot say
+"far beyond" either, because every dataset has a top 0.1 %. :class:`ExtremeValueTest`
+closes that gap. It looks at one magnitude at a time (value, fee, inputs, outputs) and
+answers two questions an investigator would ask: how many times the usual size is it,
+and is it alone up there? Both must hold, so the ordinary crowd of large transfers
+that exchanges make is not mistaken for a series of outliers.
 
 Attributions are computed by occlusion on the fitted models (robust-standardised
 ensemble score): the average of the drop when a feature is reset to the training
@@ -44,6 +55,46 @@ DETECTOR_DESCRIPTIONS = {
 }
 
 
+class ExtremeValueTest:
+    """Lone values far beyond the usual range of a feature.
+
+    For each magnitude the distance above the median is measured on a log scale, in units of the
+    spread of the ordinary bulk (median to 90th percentile, at least a factor of three). In log-normal
+    data the largest of ten thousand ordinary values reaches about 3 units, so the test starts at
+    ``START`` and is certain at ``FULL``. The result is scaled down when many other rows are of similar
+    size (at least half the value): a crowd is a habit of the dataset, not an outlier.
+    """
+
+    START, FULL = 3.0, 3.6
+    MIN_ROWS = 20
+
+    def __init__(self, columns: list[str]) -> None:
+        self.columns = columns
+
+    def score(self, frame: pd.DataFrame) -> pd.DataFrame:
+        """Per row: ``extreme`` (0-1), and for the feature behind it its name, value, typical value and number of peers."""
+        rows = len(frame)
+        best = np.zeros(rows)
+        feature = np.full(rows, "", dtype=object)
+        value, typical, peers = np.zeros(rows), np.zeros(rows), np.zeros(rows)
+        allowed = max(3.0, 0.001 * rows)  # how many others may share the height before it counts as a crowd
+        for column in self.columns:
+            values = frame[column].to_numpy(dtype=float)
+            ordered = np.sort(values[values > 0])
+            if ordered.size < self.MIN_ROWS:
+                continue
+            middle, upper = np.percentile(ordered, [50, 90])
+            distance = np.log(np.maximum(values, middle) / middle) / max(np.log(upper / middle), np.log(3.0))
+            reach = np.clip((distance - self.START) / (self.FULL - self.START), 0.0, 1.0)
+            others = ordered.size - np.searchsorted(ordered, values / 2, side="left") - 1
+            score = reach * np.clip(1 - (others - allowed) / (4 * allowed), 0.0, 1.0)
+            better = score > best
+            best = np.where(better, score, best)
+            feature[better], value[better], typical[better], peers[better] = column, values[better], middle, others[better]
+        return pd.DataFrame({"extreme": np.round(best, 4), "extreme_feature": feature, "extreme_value": value, "extreme_typical": typical,
+                             "extreme_peers": peers}, index=frame.index)
+
+
 class AnomalyEnsemble:
     def __init__(self, contamination: float = 0.05, random_state: int = 42) -> None:
         self.contamination = contamination
@@ -69,7 +120,9 @@ class AnomalyEnsemble:
                                             learning_rate_init=3e-3, batch_size="auto", max_iter=200, early_stopping=len(sample) >= 50,
                                             n_iter_no_change=8, random_state=self.random_state).fit(sample, sample)
         self.ecod_sorted = np.sort(z, axis=0)
-        skews = np.nan_to_num(skew(z, axis=0), nan=0.0)
+        with warnings.catch_warnings():  # a feature that is the same everywhere has no skew
+            warnings.simplefilter("ignore", RuntimeWarning)
+            skews = np.nan_to_num(skew(z, axis=0), nan=0.0)
         self.ecod_right = skews >= 0
         raw = self._raw(z)
         self.train_sorted = {name: np.sort(values) for name, values in raw.items()}
@@ -99,7 +152,7 @@ class AnomalyEnsemble:
         reconstruction = self.autoencoder.predict(z)
         return {
             "Isolation Forest": -self.iforest.score_samples(z),
-            "Autoencoder": np.mean((z - reconstruction) ** 2, axis=1),
+            "Autoencoder": np.log(np.mean((z - reconstruction) ** 2, axis=1) + 1e-6),
             "ECOD": self._ecod_terms(z).sum(axis=1),
         }
 
@@ -128,9 +181,15 @@ class AnomalyEnsemble:
         return result
 
     # ── explanations ────────────────────────────────────────────────────────
-    def feature_percentile(self, column: str, value: float) -> float:
+    def rarity(self, column: str, value: float) -> tuple[str, float]:
+        """("high" or "low", share of the population at least this far out on that side).
+
+        Ties count: when every tenth transaction has the value 1, a 1 is in the top 10 %, not the top 0.1 %.
+        """
         ordered = self.population[column]
-        return float(np.searchsorted(ordered, value, side="right") / len(ordered))
+        at_least = 1 - np.searchsorted(ordered, value, side="left") / len(ordered)
+        at_most = np.searchsorted(ordered, value, side="right") / len(ordered)
+        return ("high", float(at_least)) if at_least <= at_most else ("low", float(at_most))
 
     def attributions(self, frame: pd.DataFrame, top: int = 6) -> list[list[dict[str, float | str]]]:
         """Occlusion attributions for each row: features whose reset lowers the ensemble score most."""
@@ -157,17 +216,15 @@ class AnomalyEnsemble:
         for row in range(rows):
             positive = np.clip(drops[row], 0, None)
             total = positive.sum()
-            order = np.argsort(-positive)[:top]
-            output.append([
-                {
-                    "feature": self.columns[index],
-                    "value": float(values[row, index]),
-                    "percentile": round(self.feature_percentile(self.columns[index], values[row, index]), 4),
-                    "contribution": round(float(positive[index] / total), 4) if total > 0 else 0.0,
-                }
-                for index in order if positive[index] > 0
-            ])
+            items = []
+            for index in np.argsort(-positive, kind="stable")[:top]:
+                if positive[index] <= 0:
+                    break
+                side, share = self.rarity(self.columns[index], values[row, index])
+                items.append({"feature": self.columns[index], "value": float(values[row, index]), "side": side, "share": round(share, 5),
+                              "contribution": round(float(positive[index] / total), 4)})
+            output.append(items)
         return output
 
 
-__all__ = ["AnomalyEnsemble", "DETECTORS", "DETECTOR_DESCRIPTIONS"]
+__all__ = ["AnomalyEnsemble", "ExtremeValueTest", "DETECTORS", "DETECTOR_DESCRIPTIONS"]

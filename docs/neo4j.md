@@ -32,7 +32,7 @@ is reachable. Neo4j Browser is at http://localhost:7474.
 
 | Action | Effect on Neo4j |
 |---|---|
-| `POST /analyze` (dashboard: **Analyze**) | The dataset's graph is replaced, if Neo4j is reachable |
+| `POST /analyze` (dashboard: **Analyse**) | The dataset's graph is replaced, if Neo4j is reachable |
 | `python scripts/run_analysis.py --neo4j --dataset-id case42 ...` | Written under the label `case42` |
 | `./run.sh --demo --neo4j` | The demo capture is analysed and written |
 | Seed wallets changed (`PUT /datasets/{id}/seeds`) | Only the scores are refreshed in place (in the background) |
@@ -50,8 +50,8 @@ returns in under two seconds on it.
 
 ```text
 (:Wallet)-[:INPUT_FROM {amount}]->(:Transaction)-[:OUTPUT_TO {amount}]->(:Wallet)       money flow
-(:Transaction)-[:OBSERVED_IN {confidence, attributed, port}]->(:IP)                     first-seen relay = inferred origin
-(:Transaction)-[:RELAYED_BY {delay}]->(:IP)                                             later relays, seconds after the first
+(:Transaction)-[:OBSERVED_IN {confidence, attributed, port}]->(:IP)                     inferred origin (usually the IP seen first)
+(:Transaction)-[:RELAYED_BY {delay}]->(:IP)                                             other sightings, seconds after the first
 (:Wallet)-[:BROADCAST_FROM {count}]->(:IP)                                              attributed spending footprint
 (:Wallet)-[:BELONGS_TO]->(:Entity)-[:PART_OF]->(:Actor)                                 who controls / operates it
 (:Wallet)-[:IN_PATTERN {role}]->(:Pattern)<-[:PART_OF_PATTERN]-(:Transaction)           laundering structures

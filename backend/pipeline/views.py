@@ -14,15 +14,17 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from backend.correlation.flows import service_port
+from backend.correlation.flows import Tx, service_port
 from backend.ml.anomaly import DETECTORS
-from backend.ml.entities import ACTOR_LINK_TEXT
+from backend.ml.entities import ACTOR_LINK_TEXT, ENTITY_LINK_TEXT
 from backend.ml.features import FEATURE_LABELS
 from backend.ml.patterns import HOP_ROLES, TYPE_WEIGHTS
-from backend.ml.scoring import SIGNALS, build_reasons, count_of, pattern_text, top_percent
+from backend.ml.scoring import (ROTATION_NETWORKS, SIGNALS, build_reasons, count_of, pattern_text, points_as_shown, rarity_text, score_text,
+                                top_percent, transaction_taint_reason)
 
 RECIPIENT_ROLES = frozenset({"peel_recipient", "pass_through_recipient", "layering_exit", "chain_exit"})
 LEVEL_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+PATTERN_NOUNS = {"peeling_chain": "peeling chains", "layering": "layering", "rapid_passthrough": "rapid pass-through", "coinjoin": "CoinJoins"}
 GRAPH_NODE_LIMIT = 160
 
 
@@ -30,6 +32,15 @@ def _iso(ts: float | None) -> str | None:
     if ts is None or ts != ts or ts in (float("inf"), float("-inf")):
         return None
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+
+
+def _sighting_role(tx: Tx, position: int, ip: str) -> str:
+    """What one sighting of a transaction is: its origin, the origin again, or somebody passing it on."""
+    if position == tx.origin_position:
+        return "origin, heard late" if position else "first seen"
+    if ip == tx.src_ip:
+        return "origin announcing again"
+    return "relay" if position else "relay heard first"
 
 
 def _short(value: Any) -> str:
@@ -94,7 +105,7 @@ class InvestigationViews:
         if cache is not None and cache["seeds"] is self.seeds:
             return cache
         wallets = self.wallets
-        ordered = wallets.sort_values("rank")
+        ordered = wallets.sort_values("rank", kind="stable")
         actor_wallets: dict[str, list[str]] = defaultdict(list)
         entity_wallets: dict[str, list[str]] = defaultdict(list)
         for address, actor, entity in zip(ordered.index, ordered["actor_id"], ordered["entity_id"]):
@@ -121,12 +132,43 @@ class InvestigationViews:
     def _signals(self, row: Any) -> tuple[dict[str, float], dict[str, float]]:
         return ({name: float(row[f"signal_{name}"]) for name in SIGNALS}, {name: float(row[f"contrib_{name}"]) for name in SIGNALS})
 
+    @staticmethod
+    def _extreme(row: Any) -> dict[str, Any] | None:
+        """The off-the-scale value of a transaction or actor row, when the extreme-value test found one."""
+        if row["extreme"] < 0.2:
+            return None
+        return {"score": float(row["extreme"]), "feature": row["extreme_feature"], "label": FEATURE_LABELS.get(row["extreme_feature"], row["extreme_feature"]),
+                "value": float(row["extreme_value"]), "typical": float(row["extreme_typical"]), "peers": int(row["extreme_peers"])}
+
     def _group(self, kind: str, row: Any) -> tuple[str, int]:
         """(group id, number of wallets) of the entity or actor a wallet belongs to."""
         lookups = self._lookups()
         if kind == "entity":
             return row["entity_id"], len(lookups["entity_wallets"].get(row["entity_id"], ()))
         return row["actor_id"], len(lookups["actor_wallets"].get(row["actor_id"], ()))
+
+    def _suggested_owners(self, entities: list[str], limit: int = 20) -> list[dict[str, Any]]:
+        """Entities that are probably the same owner as one of these (same IP, nearly identical graph embedding), for the investigator to confirm."""
+        own, lookups, rows = set(entities), self._lookups(), []
+        for pair in self.suggested:
+            for mine, other in ((pair["a"], pair["b"]), (pair["b"], pair["a"])):
+                if mine in own and other not in own:
+                    wallets = lookups["entity_wallets"].get(other, [])
+                    rows.append({"entity_id": mine, "other": other, "other_actor": self.actors.actor_of.get(other, ""), "ip": pair["ip"], "similarity": float(pair["similarity"]),
+                                 "entities_on_ip": int(pair["on_ip"]), "wallets": len(wallets), "top_wallet": wallets[0] if wallets else None,
+                                 "risk_score": float(lookups["risk"][wallets[0]]) if wallets else 0.0, "risk_level": lookups["level"][wallets[0]] if wallets else "LOW"})
+        return rows[:limit]
+
+    def _service_basis(self, row: Any) -> tuple[str, int]:
+        """What makes a wallet service-like - its owner or the whole operator behind it - and with how many parties that deals."""
+        entity, actor = self._row("entities", row["entity_id"]), self._row("actors", row["actor_id"])
+        if row["service_score"] > float(entity["service_score"]) + 1e-3:
+            return "operator", int(actor["counterparty_entities"])
+        return "owner", int(entity["counterparty_entities"])
+
+    def dirty_share(self, wallet_id: str) -> float:
+        """Share of what a wallet received that leads back to a seed or came out of a detected structure."""
+        return max((info["share"] for info in (self.taint.get(wallet_id), self.proceeds.get(wallet_id)) if info), default=0.0)
 
     def _taint_evidence(self, wallet_id: str, row: Any) -> dict[str, Any] | None:
         kind = row["taint_kind"]
@@ -147,7 +189,7 @@ class InvestigationViews:
     def _pattern_evidence(self, wallet_id: str, row: Any) -> dict[str, Any] | None:
         kind = row["pattern_kind"]
         if kind == "cash_out":
-            return {"kind": kind, "share": float(row["received_dirty"]), "counterparties": int(self._row("entities", row["entity_id"])["counterparty_entities"])}
+            return {"kind": kind, "share": self.dirty_share(wallet_id), "counterparties": self._service_basis(row)[1]}
         if kind in ("entity", "actor"):
             source = row["pattern_source"]
             refs = [ref for ref in self._row("wallets", source)["pattern_refs"] if ref[1] not in RECIPIENT_ROLES] if source else []
@@ -164,17 +206,20 @@ class InvestigationViews:
         link = self.clustering.evidence.get(wallet_id)
         refs = [ref for ref in row["pattern_refs"] if ref[1] not in RECIPIENT_ROLES]
         association = self.association.evidence.get(wallet_id)
+        service_scope, counterparties = self._service_basis(row)
         return {
             "signals": signals, "contributions": contributions, "is_seed": bool(row["is_seed"]), "pattern_refs": refs,
             "anomaly_percentile": float(row["anomaly_percentile"]), "anomaly_agreement": float(row["anomaly_agreement"]), "detectors_total": len(DETECTORS),
             "anomaly_scope": f"{row['actor_id']}, {int(actor['address_count'])} wallets" if actor["address_count"] > 1 else None,
+            "extreme": self._extreme(actor),
             "pattern_evidence": self._pattern_evidence(wallet_id, row),
-            "network_evidence": {"nonstandard_port_share": float(actor["nonstandard_port_share"]), "broadcasts": int(actor["broadcasts"]), "asns": int(actor["relay_asns"]),
+            "network_evidence": {"nonstandard_port_share": float(actor["nonstandard_port_share"]) if self.ports_count else 0.0,
+                                 "broadcasts": int(actor["broadcasts"]), "asns": int(actor["relay_asns"]) if self.rotation_counts else 0,
                                  "countries": int(actor["relay_countries"]), "ips": int(actor["relay_ips"]), "wallets": int(actor["address_count"])},
             "association_evidence": {**association, "signal": float(row["association"])} if association and row["association"] > 0 else None,
             "entity_size": int(row["entity_size"]), "entity_id": row["entity_id"],
-            "entity_link": f"Attached to the entity by {link[0]} ({_short(link[1])})." if link else None,
-            "service_score": float(row["service_score"]), "counterparties": int(self._row("entities", row["entity_id"])["counterparty_entities"]),
+            "entity_link": f"{ENTITY_LINK_TEXT.get(link[0], link[0])} ({_short(link[1])})." if link else None,
+            "service_score": float(row["service_score"]), "service_scope": service_scope, "counterparties": counterparties,
         }
 
     def wallet_alert(self, wallet_id: str) -> dict[str, Any]:
@@ -190,7 +235,7 @@ class InvestigationViews:
         tags = [tag for tag, present in (("seed", bool(row["is_seed"])), ("cash-out", row["pattern_kind"] == "cash_out"),
                                          ("service", row["service_score"] >= 0.5), ("structure", row["structural"] >= 0.5)) if present]
         return _native({
-            "rank": int(row["rank"]), "wallet_id": wallet_id, "risk_score": float(row["risk_score"]), "risk_level": row["risk_level"],
+            "rank": int(row["lead_rank"]), "wallet_id": wallet_id, "risk_score": float(row["risk_score"]), "risk_level": row["risk_level"],
             "confidence": float(row["confidence"]), "is_seed": bool(row["is_seed"]), "entity_id": row["entity_id"],
             "entity_size": int(row["entity_size"]), "actor_id": row["actor_id"], "actor_size": int(self._row("actors", row["actor_id"])["address_count"]),
             "cluster_id": int(row["cluster_id"]), "signals": base["signals"], "contributions": base["contributions"], "patterns": pattern_types, "tags": tags,
@@ -199,7 +244,7 @@ class InvestigationViews:
 
     def wallet_alerts(self, limit: int = 200, level: str | None = None) -> list[dict[str, Any]]:
         frame = self.wallets if not level else self.wallets[self.wallets["risk_level"] == level.upper()]
-        return [self.wallet_alert(wallet_id) for wallet_id in frame.sort_values("rank").index[:limit]]
+        return [self.wallet_alert(wallet_id) for wallet_id in frame.sort_values("rank", kind="stable").index[:limit]]
 
     def wallet_detail(self, wallet_id: str) -> dict[str, Any]:
         alert = self.wallet_alert(wallet_id)
@@ -235,12 +280,13 @@ class InvestigationViews:
         return _native({
             **alert,
             "detectors": [{"name": name, "percentile": round(float(row[f"det_{name}"]), 4), "flagged": bool(row[f"det_{name}"] >= 0.95)} for name in DETECTORS],
-            "feature_attributions": [{**item, "label": FEATURE_LABELS.get(item["feature"], item["feature"])} for item in self.attributions.get(actor, [])],
+            "feature_attributions": [{**item, "label": FEATURE_LABELS.get(item["feature"], item["feature"]), "rarity": rarity_text(item)} for item in self.attributions.get(actor, [])],
             "features": {column: _native(row[column]) for column in FEATURE_LABELS if column in row.index},
             "feature_labels": {column: label for column, label in FEATURE_LABELS.items() if column in row.index},
             "entity": {"entity_id": entity, "size": len(entity_members), "wallets": entity_members[:50],
-                       "link": {"heuristic": link[0], "txid": link[1]} if link else None,
-                       "service_score": float(row["service_score"]), "counterparties": int(self._row("entities", entity)["counterparty_entities"])},
+                       "link": {"heuristic": link[0], "txid": link[1], "text": ENTITY_LINK_TEXT.get(link[0], link[0])} if link else None,
+                       "service_score": float(row["service_score"]), "counterparties": self._service_basis(row)[1], "service_scope": self._service_basis(row)[0],
+                       "suggested": self._suggested_owners([entity])},
             "actor": {"actor_id": actor, "wallets": len(actor_members), "entities": int(actor_row["entity_count"]), "risk_score": float(actor_row["risk_score"]),
                       "risk_level": actor_row["risk_level"], "top_wallets": [{"wallet_id": address, "risk_score": float(lookups["risk"][address]),
                                                                               "risk_level": lookups["level"][address]} for address in actor_members[:12]],
@@ -281,17 +327,20 @@ class InvestigationViews:
         signals, contributions = self._signals(row)
         tx = self.flows.txs[self.flows.by_txid[txid]]
         origin = self.network.origins[tx.index]
-        base = {key: _native(row[key]) for key in ("anomaly_percentile", "anomaly_agreement", "nonstandard_port", "dst_port", "ip_wallet_count", "pattern_refs",
+        base = {key: _native(row[key]) for key in ("anomaly_percentile", "anomaly_agreement", "nonstandard_port", "dst_port", "ip_owner_count", "pattern_refs",
                                                     "src_ip", "ip_flagged_share")}
+        if not self.ports_count:  # most of this capture uses other ports, so the port is no evidence
+            base["nonstandard_port"] = 0
         base.update(signals=signals, contributions=contributions, is_seed=False, detectors_total=len(DETECTORS), service_port=service_port(tx.src_port, tx.dst_port),
-                    origin_confidence=origin.confidence)
+                    origin_confidence=origin.confidence, extreme=self._extreme(row), tx=tx)
         reasons = build_reasons(base, self.patterns, self.tx_attributions.get(txid, []), None, FEATURE_LABELS, "transaction")
         if signals["taint"] > 0:
-            seed_share = self.propagation.transactions.get(txid, 0.0) if self.propagation else 0.0
-            label = (f"Spends funds {seed_share:.0%} tainted by seed wallets" if seed_share >= signals["taint"] - 1e-6
-                     else f"Spends funds from flagged wallets ({signals['taint']:.0%} of the input value carries taint)")
-            reasons.append({"category": "taint", "label": label, "detail": "Value-weighted taint of its inputs at the time of the transaction.",
-                            "contribution": round(contributions["taint"], 2)})
+            carried = [(amount * float(self._row("wallets", address)["signal_taint"]), address) for address, amount in tx.inputs]
+            address = max(carried)[1]
+            spender = self._row("wallets", address)
+            evidence = self._taint_evidence(address, spender) or ({"kind": "structure"} if spender["structural"] > 0 else None)
+            label, detail = transaction_taint_reason(evidence, address, sum(value > 0 for value, _ in carried), len(carried), signals["taint"])
+            reasons.append({"category": "taint", "label": label, "detail": detail, "contribution": round(contributions["taint"], 2)})
             reasons.sort(key=lambda reason: -reason["contribution"])
         return _native({
             "rank": int(row["rank"]), "txid": txid, "timestamp": row["timestamp"], "risk_score": float(row["risk_score"]), "risk_level": row["risk_level"],
@@ -305,7 +354,7 @@ class InvestigationViews:
 
     def transaction_alerts(self, limit: int = 200, level: str | None = None) -> list[dict[str, Any]]:
         frame = self.transactions if not level else self.transactions[self.transactions["risk_level"] == level.upper()]
-        return [self.transaction_alert(txid) for txid in frame.sort_values("rank").index[:limit]]
+        return [self.transaction_alert(txid) for txid in frame.sort_values("rank", kind="stable").index[:limit]]
 
     def transaction_detail(self, txid: str) -> dict[str, Any]:
         alert = self.transaction_alert(txid)
@@ -326,7 +375,7 @@ class InvestigationViews:
                 "timestamp": _iso(observation.ts), "seconds_after_first": round(observation.ts - tx.observations[0].ts, 3),
                 "src_ip": observation.src_ip, "src_port": observation.src_port, "dst_ip": observation.dst_ip, "dst_port": observation.dst_port,
                 "country": info.get("country", ""), "asn": info.get("asn", 0), "as_org": info.get("as_org", ""),
-                "role": "first seen" if position == 0 else ("origin announcing again" if observation.src_ip == tx.src_ip else "relay"),
+                "role": _sighting_role(tx, position, observation.src_ip),
                 "relay_ratio": round(profile.relay_ratio, 3) if profile else 0.0,
             })
         info = self.ip_info.get(tx.src_ip, {})
@@ -334,7 +383,7 @@ class InvestigationViews:
             **alert,
             "inputs": side(tx.inputs), "outputs": side(tx.outputs),
             "detectors": [{"name": name, "percentile": round(float(row[f"det_{name}"]), 4), "flagged": bool(row[f"det_{name}"] >= 0.95)} for name in DETECTORS],
-            "feature_attributions": [{**item, "label": FEATURE_LABELS.get(item["feature"], item["feature"])} for item in self.tx_attributions.get(txid, [])],
+            "feature_attributions": [{**item, "label": FEATURE_LABELS.get(item["feature"], item["feature"]), "rarity": rarity_text(item)} for item in self.tx_attributions.get(txid, [])],
             "patterns": [self.pattern_view(self.patterns[ref[0]]) for ref in row["pattern_refs"] if ref[0] in self.patterns],
             "origin": {**origin.to_dict(), "country": info.get("country") or tx.country, "asn": info.get("asn") or tx.asn, "as_org": info.get("as_org", ""),
                        "explanation": self._origin_text(origin)},
@@ -347,7 +396,10 @@ class InvestigationViews:
             return "No source IP was recorded for this transaction."
         profile = self.network.ips.get(origin.ip)
         relay = profile.relay_ratio if profile else 0.0
-        if origin.observations <= 1:
+        if origin.late_seconds is not None:
+            text = (f"Heard {origin.late_seconds:.2f} s after the first of {origin.observations} sightings, but this is an IP the operator of the wallet is known "
+                    "to broadcast from, and the first one has no other tie to it.")
+        elif origin.observations <= 1:
             text = "Observed once, so there is no later relay to compare its timing against."
         elif origin.lead_seconds is None:
             text = f"All {origin.observations} sightings came from this IP."
@@ -368,13 +420,14 @@ class InvestigationViews:
                 if ref[1] in HOP_ROLES and ref[0] in self.patterns:
                     kinds[self.patterns[ref[0]]["type"]] += 1
         return _native({
-            "rank": int(row["rank"]), "actor_id": actor_id, "risk_score": float(row["risk_score"]), "risk_level": row["risk_level"], "mean_risk": float(row["mean_risk"]),
+            "rank": int(row["rank"]), "actor_id": actor_id, "risk_score": float(row["risk_score"]), "risk_level": row["risk_level"],
+            "confidence": top["confidence"] if top else 0.0, "mean_risk": float(row["mean_risk"]),
             "max_wallet_risk": float(row["max_wallet_risk"]),
             "wallets": int(row["address_count"]), "entities": int(row["entity_count"]), "flagged_wallets": int(row["flagged_wallets"]),
             "seed_wallets": int(row["seed_wallets"]), "received_value": float(row["received_value"]), "sent_value": float(row["sent_value"]),
             "ips": int(row["relay_ips"]), "asns": int(row["relay_asns"]), "countries": int(row["relay_countries"]),
             "nonstandard_port_share": float(row["nonstandard_port_share"]), "anomaly_percentile": float(row["anomaly_percentile"]),
-            "service_score": float(row["service_score"]), "patterns": dict(kinds),
+            "service_score": float(row["service_score"]), "service": actor_id in self._service_operators, "patterns": dict(kinds),
             "top_wallet": members[0] if members else None, "top_reason": top["top_reason"] if top else "No significant signals",
         })
 
@@ -388,7 +441,7 @@ class InvestigationViews:
 
     def actor_alerts(self, limit: int = 200, level: str | None = None) -> list[dict[str, Any]]:
         frame = self.actor_frame if not level else self.actor_frame[self.actor_frame["risk_level"] == level.upper()]
-        return [self.actor_alert(actor_id) for actor_id in frame.sort_values("rank").index[:limit]]
+        return [self.actor_alert(actor_id) for actor_id in frame.sort_values("rank", kind="stable").index[:limit]]
 
     def actor_detail(self, actor_id: str) -> dict[str, Any]:
         alert = self.actor_alert(actor_id)
@@ -418,12 +471,12 @@ class InvestigationViews:
         if alert["seed_wallets"]:
             reasons.append({"category": "seed", "label": f"{alert['seed_wallets']} of its wallets are known illicit seeds", "detail": "", "contribution": 0.0})
         if alert["patterns"]:
-            listed = ", ".join(f"{count} in a {kind.replace('_', ' ')}" for kind, count in sorted(alert["patterns"].items(), key=lambda item: -item[1]))
+            listed = ", ".join(f"{count} in {PATTERN_NOUNS.get(kind, kind.replace('_', ' '))}" for kind, count in sorted(alert["patterns"].items(), key=lambda item: -item[1]))
             reasons.append({"category": "pattern", "label": f"Wallets inside laundering structures: {listed}", "detail": "", "contribution": 0.0})
-        if row["relay_asns"] > 3:
+        if row["relay_asns"] > ROTATION_NETWORKS and self.rotation_counts:
             reasons.append({"category": "network", "label": f"Broadcasts from {int(row['relay_asns'])} networks in {int(row['relay_countries'])} countries ({int(row['relay_ips'])} IPs)",
                             "detail": f"{int(row['broadcasts'])} attributed broadcasts.", "contribution": 0.0})
-        if row["nonstandard_port_share"] > 0.1 and row["broadcasts"] >= 3:
+        if row["nonstandard_port_share"] > 0.1 and row["broadcasts"] >= 3 and self.ports_count:
             reasons.append({"category": "network", "label": f"{row['nonstandard_port_share']:.0%} of its broadcasts used non-standard ports", "detail": "", "contribution": 0.0})
         if row["anomaly_percentile"] >= 0.95:
             reasons.append({"category": "anomaly", "label": f"Behaviour is a statistical outlier ({top_percent(row['anomaly_percentile'])} of actors)",
@@ -435,12 +488,12 @@ class InvestigationViews:
         return _native({
             **alert, "reasons": reasons,
             "detectors": [{"name": name, "percentile": round(float(row[f"det_{name}"]), 4), "flagged": bool(row[f"det_{name}"] >= 0.95)} for name in DETECTORS],
-            "feature_attributions": [{**item, "label": FEATURE_LABELS.get(item["feature"], item["feature"])} for item in self.attributions.get(actor_id, [])],
+            "feature_attributions": [{**item, "label": FEATURE_LABELS.get(item["feature"], item["feature"]), "rarity": rarity_text(item)} for item in self.attributions.get(actor_id, [])],
             "features": {column: _native(row[column]) for column in FEATURE_LABELS if column in row.index},
             "feature_labels": {column: label for column, label in FEATURE_LABELS.items() if column in row.index},
             "top_wallets": [{"wallet_id": address, "risk_score": float(lookups["risk"][address]), "risk_level": lookups["level"][address],
                              "entity_id": self.clustering.entity_of[address]} for address in members[:60]],
-            "entity_list": entities[:60], "ip_list": ips,
+            "entity_list": entities[:60], "ip_list": ips, "suggested": self._suggested_owners(self.actors.members.get(actor_id, [])),
         })
 
     # ── IPs ─────────────────────────────────────────────────────────────────
@@ -476,7 +529,7 @@ class InvestigationViews:
         frame = self.ips if include_relays else self.ips[self.ips["originated"] > 0]
         if level:
             frame = frame[frame["risk_level"] == level.upper()]
-        return [self.ip_alert(ip) for ip in frame.sort_values("rank").index[:limit]]
+        return [self.ip_alert(ip) for ip in frame.sort_values("rank", kind="stable").index[:limit]]
 
     def ip_detail(self, ip: str) -> dict[str, Any]:
         alert = self.ip_alert(ip)
@@ -496,7 +549,7 @@ class InvestigationViews:
             reasons.append({"category": "network", "label": alert["top_reason"],
                             "detail": f"Risk-weighted share of its traffic: {alert['risk_score']:.0f}/100. {alert['flagged_share']:.0%} of its broadcasts come from wallets with direct evidence.",
                             "contribution": 0.0})
-        if alert["nonstandard_port_share"] > 0.1:
+        if alert["nonstandard_port_share"] > 0.1 and self.ports_count:
             reasons.append({"category": "network", "label": f"{alert['nonstandard_port_share']:.0%} of the transactions it originated used non-standard ports", "detail": "", "contribution": 0.0})
         if alert["role"] == "relay node":
             reasons.append({"category": "network", "label": f"Behaves as a relay node ({alert['relay_ratio']:.0%} of its sightings pass on other parties' transactions)",
@@ -529,23 +582,25 @@ class InvestigationViews:
         return [self.pattern_view(pattern) for pattern in items]
 
     def clusters(self) -> list[dict[str, Any]]:
+        """Communities of the payment graph, those with the most flagged wallets first and the unassigned entities last."""
         output = []
         for cluster_id, frame in self.wallets.groupby("cluster_id"):
-            top = frame.sort_values("rank").head(8)
+            top = frame.sort_values("rank", kind="stable").head(8)
             kinds: Counter = Counter()
             for refs in frame["pattern_refs"]:
-                for pattern_id in {ref[0] for ref in refs}:
-                    kinds[self.patterns[pattern_id]["type"]] += 1
-            flagged = int(frame["risk_level"].isin(["HIGH", "CRITICAL"]).sum())
-            dominant = kinds.most_common(1)[0][0].replace("_", " ") if kinds else None
-            label = "Unassigned entities" if cluster_id == -1 else f"Community {cluster_id}: {len(frame)} wallets" + (f", {dominant}" if dominant else "")
+                for kind in {self.patterns[ref[0]]["type"] for ref in refs}:
+                    kinds[kind] += 1
+            # Named after a structure only if enough of its wallets are in one: a few CoinJoin users say nothing about a community.
+            named = [PATTERN_NOUNS[kind] for kind, count in kinds.most_common() if count >= (0.5 if kind == "coinjoin" else 0.2) * len(frame)]
+            label = "Unassigned entities" if cluster_id == -1 else f"Community {cluster_id}" + (f": {' and '.join(named)}" if named else "")
             output.append(_native({
                 "cluster_id": int(cluster_id), "label": label, "wallet_count": len(frame), "entity_count": int(frame["entity_id"].nunique()),
-                "avg_risk": round(float(frame["risk_score"].mean()), 2), "max_risk": float(frame["risk_score"].max()), "flagged_count": flagged,
+                "avg_risk": round(float(frame["risk_score"].mean()), 2), "max_risk": float(frame["risk_score"].max()),
+                "flagged_count": int(frame["risk_level"].isin(["HIGH", "CRITICAL"]).sum()),
                 "top_wallets": [{"wallet_id": wallet_id, "risk_score": float(row["risk_score"]), "risk_level": row["risk_level"]} for wallet_id, row in top.iterrows()],
                 "pattern_counts": dict(kinds),
             }))
-        output.sort(key=lambda item: (item["cluster_id"] == -1, -item["avg_risk"]))
+        output.sort(key=lambda item: (item["cluster_id"] == -1, -item["flagged_count"], -item["max_risk"], item["cluster_id"]))
         return output
 
     # ── link analysis ───────────────────────────────────────────────────────
@@ -619,7 +674,7 @@ class InvestigationViews:
                 edges[f"{tx.txid}@{tx.src_ip}"] = {"id": f"{tx.txid}@{tx.src_ip}", "source": tx.txid, "target": tx.src_ip, "type": "OBSERVED_IN",
                                                    "confidence": round(origin.confidence, 3), "attributed": origin.attributed}
             if relays:
-                for observation in tx.observations[1:]:
+                for observation in tx.observations:
                     if observation.src_ip != tx.src_ip and add_ip(observation.src_ip):
                         key = f"{tx.txid}~{observation.src_ip}"
                         edges.setdefault(key, {"id": key, "source": tx.txid, "target": observation.src_ip, "type": "RELAYED_BY",
@@ -647,18 +702,18 @@ class InvestigationViews:
         def trace(start: str, forward: bool, hops: int, fan: int = 3) -> None:
             """Follow the largest flows forward (where the money went) or backward (where it came from)."""
             add_wallet(start)
-            frontier = [(start, float("-inf") if forward else float("inf"))]
+            frontier = [(start, 0 if forward else len(self.flows.txs))]
             seen = {start}
             for _ in range(hops):
                 following = []
-                for address, moment in frontier:
+                for address, since in frontier:
                     if address != start and self._row("wallets", address)["service_score"] >= 0.5:
                         stops.add(address)  # a service pools everyone's funds: following it further says nothing
                         continue
                     if forward:
-                        indices = [index for index in self.flows.spent.get(address, []) if self.flows.txs[index].ts >= moment][:fan]
+                        indices = [index for index in self.flows.spent.get(address, []) if index >= since][:fan]
                     else:
-                        indices = [index for index in self.flows.received.get(address, []) if self.flows.txs[index].ts <= moment][-fan:]
+                        indices = [index for index in self.flows.received.get(address, []) if index <= since][-fan:]
                     for index in indices:
                         tx = self.flows.txs[index]
                         if not add_tx_node(index):
@@ -676,7 +731,7 @@ class InvestigationViews:
                                 link_input(other, index, amount)
                             if other not in seen:
                                 seen.add(other)
-                                following.append((other, tx.ts))
+                                following.append((other, index))
                 frontier = following
 
         if focus_type == "wallet":
@@ -703,14 +758,14 @@ class InvestigationViews:
                     if earlier:
                         add_tx(earlier[-1])
                 for address in tx.output_addresses:
-                    spend = self.flows.next_spend(address, tx.ts)
+                    spend = self.flows.next_spend(address, tx)
                     if spend is not None:
                         add_tx(spend.index)
         elif focus_type == "pattern":
             for txid in self.patterns[focus_id]["txids"]:
                 add_tx(self.flows.by_txid[txid], with_ip=True)
         elif focus_type == "cluster":
-            members = self.wallets[self.wallets["cluster_id"] == int(focus_id)].sort_values("rank").index[:30]
+            members = self.wallets[self.wallets["cluster_id"] == int(focus_id)].sort_values("rank", kind="stable").index[:30]
             chosen = set(members)
             for address in members:
                 add_wallet(address)
@@ -811,7 +866,7 @@ class InvestigationViews:
                      *[a["contributions"][name] for name in SIGNALS], a["src_ip"], a["dst_port"], a["country"], a["origin_confidence"], a["relay_count"],
                      a["total_input"], a["total_output"], a["fee"], " ".join(a["patterns"])] for a in self.transaction_alerts(limit)]
         elif kind == "actors":
-            header = ["rank", "actor_id", "risk_score", "risk_level", "wallets", "entities", "flagged_wallets", "seed_wallets", "received_value", "sent_value",
+            header = ["rank", "actor_id", "risk_score", "risk_level", "confidence", "wallets", "entities", "flagged_wallets", "seed_wallets", "received_value", "sent_value",
                       "ips", "asns", "countries", "nonstandard_port_share", "top_wallet", "top_reason"]
             rows = [[a[key] for key in header] for a in self.actor_alerts(limit)]
         elif kind == "ips":
@@ -830,24 +885,26 @@ class InvestigationViews:
         """A self-contained evidence sheet for one lead, ready to paste into a case file."""
         detail = {"wallet": self.wallet_detail, "transaction": self.transaction_detail, "actor": self.actor_detail, "ip": self.ip_detail}[kind](identifier)
         lines = [f"# {kind.capitalize()} lead: `{identifier}`", "",
-                 f"- **Risk:** {detail['risk_score']:.1f} / 100 ({detail['risk_level']})" + (f", confidence {detail['confidence']:.0%}" if "confidence" in detail else ""),
-                 f"- **Rank:** #{detail['rank']}", f"- **Summary:** {detail['top_reason']}", ""]
+                 f"- **Risk:** {score_text(detail['risk_score'])} / 100 ({detail['risk_level']})" + (f", confidence {detail['confidence']:.0%}" if "confidence" in detail else ""),
+                 f"- **Rank:** #{detail['rank']}" if detail["rank"] else "- **Rank:** known before the analysis (seed)", f"- **Summary:** {detail['top_reason']}", ""]
+        reason_points: list[float] = []
         if detail.get("contributions"):
+            points, reason_points = points_as_shown(detail)
             lines += ["## Why flagged", "", "| Signal | Points | Signal strength |", "|---|---|---|"]
-            lines += [f"| {name} | {detail['contributions'][name]:.1f} | {detail['signals'][name]:.2f} |" for name in SIGNALS]
+            lines += [f"| {'structure' if name == 'pattern' else name} | {points[name]:.1f} | {detail['signals'][name]:.2f} |" for name in SIGNALS]
             lines.append("")
         if detail.get("reasons"):
             lines += ["## Evidence", ""]
-            for reason in detail["reasons"]:
-                points = f" (+{reason['contribution']:.1f})" if reason.get("contribution") else ""
-                lines.append(f"- **{reason['label']}**{points}" + (f" - {reason['detail']}" if reason.get("detail") else ""))
+            for number, reason in enumerate(detail["reasons"]):
+                added = f" (+{reason_points[number]:.1f})" if number < len(reason_points) and reason_points[number] else ""
+                lines.append(f"- **{reason['label']}**{added}" + (f" - {reason['detail']}" if reason.get("detail") else ""))
             lines.append("")
         if kind == "wallet":
             lines += [f"## Ownership", "", f"- Entity `{detail['entity']['entity_id']}` with {count_of(detail['entity']['size'], 'address', 'addresses')}; "
                       f"actor `{detail['actor']['actor_id']}` with {count_of(detail['actor']['wallets'], 'wallet')} in "
                       f"{count_of(detail['actor']['entities'], 'entity', 'entities')}."]
             if detail["entity"].get("link"):
-                lines.append(f"- Attached to the entity by {detail['entity']['link']['heuristic']} (`{_short(detail['entity']['link']['txid'])}`).")
+                lines.append(f"- {detail['entity']['link']['text']} (`{_short(detail['entity']['link']['txid'])}`).")
             link = detail["actor"].get("link")
             if link:
                 where = "".join([f", IP {link['ip']}" if link.get("ip") else "", f", address `{_short(link['address'])}`" if link.get("address") else ""])

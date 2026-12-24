@@ -19,7 +19,7 @@ export default function AnalysisProgress({ job, compact = false }) {
         <Spinner label="Analysis running" />
         <span>
           Analysing <strong>{job.name}</strong>
-          <span className="progress-stage"> · {stage}</span>
+          <span className="progress-stage">: {stage}</span>
         </span>
       </span>
       <div
