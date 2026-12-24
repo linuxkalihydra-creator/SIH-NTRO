@@ -141,6 +141,7 @@ Environment variables (or `.env`, copied from `.env.example`):
 | `FRONTEND_DIST` | `frontend/dist` | Built dashboard served at `/` |
 | `BITCOIN_STANDARD_PORTS` | `8333` | Ports that count as standard (comma separated) |
 | `HOST`, `PORT` | `127.0.0.1`, `8000` | Read by `run.sh` |
+| `ADMIN_KEY` | none | Makes the service view-only for whoever has not opened `/unlock?key=...` with this key ([`deployment.md`](deployment.md)) |
 
 Model constants are named at the top of the module that uses them:
 `backend/ml/scoring.py` (signal weights, levels, inheritance),

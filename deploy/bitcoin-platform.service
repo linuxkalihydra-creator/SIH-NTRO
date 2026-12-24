@@ -1,0 +1,47 @@
+# The platform as a public, view-only demo. Installed by deploy/deploy.sh, explained in docs/deployment.md.
+[Unit]
+Description=Bitcoin Investigation Platform, public demo
+After=network.target
+
+[Service]
+# A user made for this service alone. It can write to /var/lib/bitcoin-platform and nowhere else.
+DynamicUser=yes
+StateDirectory=bitcoin-platform
+WorkingDirectory=/srv/bitcoin-platform
+BindReadOnlyPaths=@VENV@:/srv/bitcoin-platform/.venv
+Environment=DATASET_STORE_DIR=/var/lib/bitcoin-platform/datasets MONITOR_INBOX=/var/lib/bitcoin-platform/inbox
+Environment=DATA_ROOTS=/srv/bitcoin-platform/data MAX_UPLOAD_MB=30 CACHED_ANALYSES=2 PYTHONDONTWRITEBYTECODE=1
+# ADMIN_KEY: without it, a visitor may only look.
+EnvironmentFile=/etc/bitcoin-platform.env
+ExecStart=/srv/bitcoin-platform/.venv/bin/python -m uvicorn backend.api.main:app --host 127.0.0.1 --port 8088 --no-access-log
+Restart=always
+RestartSec=3
+
+# Whatever visitors do, the rest of the machine keeps its memory and half a processor.
+MemoryMax=1000M
+CPUQuota=150%
+TasksMax=100
+
+# The platform works offline, so it may talk to this machine only.
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+ProtectHome=tmpfs
+PrivateDevices=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+CapabilityBoundingSet=
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

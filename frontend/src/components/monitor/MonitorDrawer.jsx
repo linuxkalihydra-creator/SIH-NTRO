@@ -26,7 +26,7 @@ function NumberField({ label, value, min, max, step = 1, unit, onChange }) {
  * Starts and stops monitoring. Two sources: a folder that network probes write into, or a
  * capture that is already here, played back as if its traffic arrived now.
  */
-export default function MonitorDrawer({ dataset, seedCount, inbox, active, busy, onStart, onStop, onOpen, onClose }) {
+export default function MonitorDrawer({ dataset, seedCount, inbox, active, busy, readOnly, onStart, onStop, onOpen, onClose }) {
   const live = Boolean(dataset?.live);
   const [mode, setMode] = useState(dataset && !live ? 'replay' : 'folder');
   const [threshold, setThreshold] = useState('HIGH');
@@ -45,7 +45,7 @@ export default function MonitorDrawer({ dataset, seedCount, inbox, active, busy,
         </p>
         <div className="drawer-foot">
           {!shown && <button type="button" className="btn" onClick={() => onOpen(active.dataset_id)}>Open it</button>}
-          <button type="button" className="btn btn-primary" onClick={() => onStop(active.dataset_id)} disabled={busy}>{busy ? 'Stopping…' : 'Stop monitoring'}</button>
+          <button type="button" className="btn btn-primary" onClick={() => onStop(active.dataset_id)} disabled={busy || readOnly}>{busy ? 'Stopping…' : 'Stop monitoring'}</button>
         </div>
       </Drawer>
     );
@@ -130,9 +130,10 @@ export default function MonitorDrawer({ dataset, seedCount, inbox, active, busy,
             : 'Seeds you add later become the watchlist: any of them appearing raises an alert at once.'}
         </p>
 
+        {readOnly && <p className="note small">Starting is switched off in this view-only demo.</p>}
         <div className="drawer-foot">
           <button type="button" className="btn" onClick={onClose}>Close</button>
-          <button type="submit" className="btn btn-primary" disabled={busy || (mode === 'replay' && (!dataset || live))}>
+          <button type="submit" className="btn btn-primary" disabled={busy || readOnly || (mode === 'replay' && (!dataset || live))}>
             {busy ? 'Starting…' : mode === 'folder' && live ? 'Continue monitoring' : 'Start monitoring'}
           </button>
         </div>

@@ -1,0 +1,24 @@
+# Gives the demo a public https address without opening a port: the tunnel connects outwards to Cloudflare.
+# The address is a random one and changes whenever this service restarts.
+[Unit]
+Description=Public address of the Bitcoin Investigation Platform (Cloudflare quick tunnel)
+Wants=network-online.target
+After=network-online.target bitcoin-platform.service
+
+[Service]
+DynamicUser=yes
+ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate --metrics 127.0.0.1:20241 --url http://127.0.0.1:8088
+Restart=always
+RestartSec=5
+MemoryMax=200M
+ProtectHome=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+RestrictNamespaces=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

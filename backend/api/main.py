@@ -13,18 +13,19 @@ from __future__ import annotations
 import io
 import logging
 import os
+import secrets
 import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.docs import get_swagger_ui_html
 from pydantic import BaseModel, Field
 from starlette.middleware.gzip import GZipMiddleware
-from starlette.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse, Response
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.staticfiles import StaticFiles
 
 from backend import __version__
@@ -43,6 +44,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 EXAMPLE_FILE = PROJECT_ROOT / "data" / "synthetic" / "transactions.csv"
 EXAMPLE_SEEDS = EXAMPLE_FILE.with_name("seed_wallets.txt")
 FOCUS_TYPES = "wallet|transaction|pattern|cluster|actor|ip"
+ADMIN_KEY = os.getenv("ADMIN_KEY", "")  # for a public address: everybody may look, only browsers that opened /unlock?key=... may change anything
+ADMIN_COOKIE = "admin_key"
 
 app = FastAPI(title="Bitcoin Investigation Platform", version=__version__,
               description="Offline monitoring and analysis of Bitcoin transaction traffic: ingestion, network/blockchain correlation, ML detection and explainable leads.",
@@ -57,6 +60,26 @@ app.add_middleware(
 )
 # Lead lists, graphs and exports are repetitive JSON/CSV: compressing them cuts the payload about tenfold.
 app.add_middleware(GZipMiddleware, minimum_size=2048)
+
+
+def _may_change(request: Request) -> bool:
+    return not ADMIN_KEY or secrets.compare_digest(request.cookies.get(ADMIN_COOKIE, "").encode(), ADMIN_KEY.encode())
+
+
+class ViewOnly:
+    """With ``$ADMIN_KEY`` set, refuses whatever could change something, before its body is read: nobody can fill the disk with an upload."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        answer = self.app
+        if scope["type"] == "http" and scope["method"] not in ("GET", "HEAD", "OPTIONS") and not _may_change(Request(scope)):
+            answer = JSONResponse({"detail": "This is a view-only demo: uploads, analyses, monitoring and changes are switched off."}, status_code=403)
+        await answer(scope, receive, send)
+
+
+app.add_middleware(ViewOnly)
 router = APIRouter()
 
 
@@ -218,13 +241,14 @@ def _not_found(kind: str, identifier: str) -> HTTPException:
 
 # ── datasets ────────────────────────────────────────────────────────────────
 @router.get("/health")
-def health() -> dict[str, Any]:
+def health(request: Request) -> dict[str, Any]:
+    service = {"status": "ok", "version": __version__, "read_only": not _may_change(request)}
     client = Neo4jClient()
     try:
         client.connect()
-        return {"status": "ok", "version": __version__, "graph_available": True, "graph_status": "Neo4j connectivity verified"}
+        return {**service, "graph_available": True, "graph_status": "Neo4j connectivity verified"}
     except Neo4jUnavailableError:
-        return {"status": "ok", "version": __version__, "graph_available": False, "graph_status": "Neo4j is not reachable (optional): analysis, leads and link graphs work without it"}
+        return {**service, "graph_available": False, "graph_status": "Neo4j is not reachable (optional): analysis, leads and link graphs work without it"}
     finally:
         client.close()
 
@@ -687,6 +711,17 @@ def report(kind: str, identifier: str, dataset_id: str = Query(...)) -> PlainTex
 
 app.include_router(router)
 app.include_router(router, prefix="/api", include_in_schema=False)
+
+
+@app.get("/unlock", include_in_schema=False)
+def unlock(request: Request, key: str = Query("")) -> RedirectResponse:
+    """The owner of a view-only service opens this once with the key; from then on that browser may change things."""
+    if not ADMIN_KEY or not secrets.compare_digest(key.encode(), ADMIN_KEY.encode()):
+        raise HTTPException(status_code=403, detail="This key is not valid.")
+    response = RedirectResponse("/", status_code=303)
+    # Strict: a form on another website cannot use the permission of this browser.
+    response.set_cookie(ADMIN_COOKIE, key, max_age=30 * 86400, httponly=True, samesite="strict", secure=request.url.scheme == "https")
+    return response
 
 
 # ── API reference (Swagger UI from the project, so that it needs no network) ──

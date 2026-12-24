@@ -109,6 +109,14 @@ everything else works and the link graph is served from the stored analysis.
 cp .env.example .env && docker compose up -d --build     # platform + Neo4j on 127.0.0.1:8000
 ```
 
+### Optional: a public demo
+
+```bash
+bash deploy/deploy.sh       # Linux with systemd; prints a public link that is view-only, and one for you
+```
+
+[`docs/deployment.md`](docs/deployment.md) says what runs and how long the link lasts.
+
 ### Settings
 
 Every setting is optional. Copy `.env.example` to `.env` and see
@@ -302,7 +310,8 @@ scripts/         run_analysis, monitor, generate_dataset, evaluate_models, bench
                  ablation, calibrate_confidence, load_demo, download_geoip, make_offline_bundle.sh
 data/synthetic/  demo capture (CSV, JSON, XML), seed list, ground truth
 data/geoip/      the bundled DB-IP Lite databases
-docs/            requirements, write-up, demo, methods, pipeline, dataset, API, Neo4j
+docs/            requirements, write-up, demo, methods, pipeline, dataset, API, Neo4j, deployment
+deploy/          puts a view-only demo online (systemd services, Cloudflare tunnel)
 tests/           ingestion, correlation, models, pipeline, monitoring, reports, API, quality floors
 run.sh  demo.sh  Makefile  Dockerfile  docker-compose.yml
 ```

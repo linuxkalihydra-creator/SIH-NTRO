@@ -3,7 +3,7 @@ import { parseIds } from '../lib/format.js';
 import { CopyButton, Drawer } from './common.jsx';
 import Icon from './Icon.jsx';
 
-export default function SeedsDrawer({ seeds, analysed, busy, unknownSeeds, onApply, onClose, onSelectWallet }) {
+export default function SeedsDrawer({ seeds, analysed, busy, readOnly, unknownSeeds, onApply, onClose, onSelectWallet }) {
   const [draft, setDraft] = useState(() => [...seeds]);
   const [text, setText] = useState('');
   const [fileError, setFileError] = useState(null);
@@ -32,7 +32,7 @@ export default function SeedsDrawer({ seeds, analysed, busy, unknownSeeds, onApp
   };
 
   return (
-    <Drawer id="seeds-title" title="Known illicit wallets (seeds)" onClose={onClose} focus="textarea">
+    <Drawer id="seeds-title" title="Known illicit wallets (seeds)" onClose={onClose} focus={readOnly ? 'button' : 'textarea'}>
         <p className="muted small">
           Wallets you already know to be illicit. Their money is traced forward in time, and every score is computed again. Leads are found without seeds too.
         </p>
@@ -40,40 +40,44 @@ export default function SeedsDrawer({ seeds, analysed, busy, unknownSeeds, onApp
           <p className="note small">This dataset has not been analysed yet. The seeds are used when you run the analysis.</p>
         )}
 
-        <label className="field-label" htmlFor="seed-input">Add wallet ids (one per line or comma separated)</label>
-        <textarea
-          id="seed-input"
-          rows={4}
-          value={text}
-          onChange={(event) => setText(event.target.value)}
-          placeholder="bc1q…&#10;1A1zP1…"
-          spellCheck={false}
-        />
-        <div className="row gap wrap">
-          <button type="button" className="btn btn-small" disabled={!pasted.length} onClick={() => { addIds(pasted); setText(''); }}>
-            Add {pasted.length || ''} id{pasted.length === 1 ? '' : 's'}
-          </button>
-          <input
-            ref={fileRef}
-            type="file"
-            accept=".txt,.csv,text/plain,text/csv"
-            className="sr-only"
-            tabIndex={-1}
-            aria-hidden="true"
-            onChange={(event) => {
-              const file = event.target.files?.[0];
-              event.target.value = '';
-              if (file) loadFile(file);
-            }}
-          />
-          <button type="button" className="btn btn-small" onClick={() => fileRef.current?.click()}>Load a file</button>
-          {draft.length > 0 && (
-            <button type="button" className="btn btn-small" onClick={() => setDraft([])}>Clear all</button>
-          )}
-        </div>
-        {fileError && <p className="error-text small">{fileError}</p>}
+        {readOnly ? <p className="note small">The seeds cannot be changed in this view-only demo.</p> : (
+          <>
+            <label className="field-label" htmlFor="seed-input">Add wallet ids (one per line or comma separated)</label>
+            <textarea
+              id="seed-input"
+              rows={4}
+              value={text}
+              onChange={(event) => setText(event.target.value)}
+              placeholder="bc1q…&#10;1A1zP1…"
+              spellCheck={false}
+            />
+            <div className="row gap wrap">
+              <button type="button" className="btn btn-small" disabled={!pasted.length} onClick={() => { addIds(pasted); setText(''); }}>
+                Add {pasted.length || ''} id{pasted.length === 1 ? '' : 's'}
+              </button>
+              <input
+                ref={fileRef}
+                type="file"
+                accept=".txt,.csv,text/plain,text/csv"
+                className="sr-only"
+                tabIndex={-1}
+                aria-hidden="true"
+                onChange={(event) => {
+                  const file = event.target.files?.[0];
+                  event.target.value = '';
+                  if (file) loadFile(file);
+                }}
+              />
+              <button type="button" className="btn btn-small" onClick={() => fileRef.current?.click()}>Load a file</button>
+              {draft.length > 0 && (
+                <button type="button" className="btn btn-small" onClick={() => setDraft([])}>Clear all</button>
+              )}
+            </div>
+            {fileError && <p className="error-text small">{fileError}</p>}
+          </>
+        )}
 
-        <h3 className="drawer-subhead">Seeds to apply ({draft.length})</h3>
+        <h3 className="drawer-subhead">{readOnly ? 'Seeds in use' : 'Seeds to apply'} ({draft.length})</h3>
         {draft.length === 0 ? (
           <p className="muted small">No seed wallets. Leads then rest on unusual behaviour, detected structures and network evidence alone.</p>
         ) : (
@@ -85,7 +89,7 @@ export default function SeedsDrawer({ seeds, analysed, busy, unknownSeeds, onApp
                 </button>
                 {unknown.has(id) && <span className="chip chip-warn chip-small">not in dataset</span>}
                 <CopyButton text={id} />
-                <button type="button" className="icon-button" onClick={() => setDraft((c) => c.filter((s) => s !== id))} aria-label={`Remove seed ${id}`}><Icon name="close" size={14} /></button>
+                {!readOnly && <button type="button" className="icon-button" onClick={() => setDraft((c) => c.filter((s) => s !== id))} aria-label={`Remove seed ${id}`}><Icon name="close" size={14} /></button>}
               </li>
             ))}
           </ul>
@@ -102,9 +106,11 @@ export default function SeedsDrawer({ seeds, analysed, busy, unknownSeeds, onApp
 
         <div className="drawer-foot">
           <button type="button" className="btn" onClick={onClose}>Close</button>
-          <button type="button" className="btn btn-primary" onClick={apply} disabled={busy || !changed}>
-            {busy ? 'Working…' : analysed ? 'Apply seeds' : 'Save for the analysis'}
-          </button>
+          {!readOnly && (
+            <button type="button" className="btn btn-primary" onClick={apply} disabled={busy || !changed}>
+              {busy ? 'Working…' : analysed ? 'Apply seeds' : 'Save for the analysis'}
+            </button>
+          )}
         </div>
     </Drawer>
   );

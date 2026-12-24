@@ -147,7 +147,7 @@ function AlertItem({ alert, latest, selected, onSelect }) {
 }
 
 /** The state of a live capture, what has arrived and the alerts it raised. */
-export default function LivePanel({ live, datasetId, selection, busy, onStop, onContinue, onSelect }) {
+export default function LivePanel({ live, datasetId, selection, busy, readOnly, onStop, onContinue, onSelect }) {
   const status = live?.status;
   const running = isRunning(status);
   const now = useNow(running && !status?.analysing && status?.mode === 'replay');
@@ -184,8 +184,8 @@ export default function LivePanel({ live, datasetId, selection, busy, onStop, on
         {arrived.length > 0 && <Arrivals shown={arrived} replay={status.mode === 'replay'} />}
         <div className="row gap wrap">
           {running
-            ? <button type="button" className="btn btn-small" onClick={onStop} disabled={busy}>{busy ? 'Stopping…' : 'Stop monitoring'}</button>
-            : <button type="button" className="btn btn-small" onClick={onContinue} disabled={busy}>Watch for more traffic</button>}
+            ? <button type="button" className="btn btn-small" onClick={onStop} disabled={busy || readOnly}>{busy ? 'Stopping…' : 'Stop monitoring'}</button>
+            : <button type="button" className="btn btn-small" onClick={onContinue} disabled={busy || readOnly}>Watch for more traffic</button>}
           {alerts.length > 0 && <a className="btn btn-small" href={monitorAlertsUrl(datasetId)} download="alerts.csv"><Icon name="download" size={14} /> Alerts as CSV</a>}
         </div>
       </div>

@@ -11,19 +11,22 @@ The platform is one FastAPI process. Start it with `./run.sh` (or
 - Responses are JSON unless stated otherwise, and are gzip-compressed above 2 KB.
 - Ids stand in the path percent-encoded. Some captures use ids with a slash:
   `node/7` is requested as `/wallets/node%2F7`.
-- Errors use the usual codes: `400` unusable file, `404` unknown dataset or
+- Errors use the usual codes: `400` unusable file, `403` not allowed, `404` unknown dataset or
   identifier, `409` dataset not analysed yet (or already being analysed or
   monitored), `422` invalid parameters. `detail` says what is wrong in a
   sentence, for example which columns of an unusable file were not understood.
-- There is no authentication: the service binds to `127.0.0.1` and is meant for
+- There are no user accounts: the service binds to `127.0.0.1` and is meant for
   an offline analyst workstation. Put it behind a reverse proxy with
   authentication before exposing it on a network.
+- With `ADMIN_KEY` set, the service is view-only: everything except `GET` answers
+  `403`. A browser that has opened `/unlock?key=...` once gets a cookie and may
+  change things again. This is made for a public demo, see [`deployment.md`](deployment.md).
 
 ## Datasets
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/health` | Service status, version, and whether Neo4j is reachable |
+| `GET` | `/health` | Service status, version, whether this caller may only look (`read_only`), and whether Neo4j is reachable |
 | `POST` | `/datasets/example` | Add the bundled synthetic capture. The answer carries its known illicit `seed_wallets`. Calling it again returns the same dataset |
 | `POST` | `/datasets/upload` | Upload a capture (multipart field `file`). Returns `201` with `dataset_id` |
 | `POST` | `/datasets` | Register a file already on disk: `{"path": "data/synthetic/transactions.csv"}`. Only files below `DATA_ROOTS` (default: the project's `data/`) can be named |

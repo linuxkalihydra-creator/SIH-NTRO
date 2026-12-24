@@ -176,6 +176,9 @@ export default function App() {
     };
   }, []);
 
+  // On a public address everybody may look, and only the owner may change anything.
+  const readOnly = Boolean(health.data?.read_only);
+
   // ── Overview + leads (refetched whenever `refresh` changes) ─────────
   const [refresh, setRefresh] = useState(0);
   // Counts the arrivals of a live capture. Kept apart from `refresh`: the lead that is being read is not replaced by them.
@@ -629,6 +632,7 @@ export default function App() {
         datasetId={datasetId}
         selection={selection}
         busy={busy?.kind === 'monitor'}
+        readOnly={readOnly}
         onStop={() => endMonitoring(datasetId)}
         onContinue={() => beginMonitoring({ mode: 'folder', dataset_id: datasetId, threshold: live?.status?.threshold || 'HIGH' })}
         onSelect={select}
@@ -645,7 +649,7 @@ export default function App() {
       </StatusBox>
     );
   } else if (!datasets.length) {
-    content = <Start onExample={openExample} onUpload={() => fileRef.current?.click()} onMonitor={openMonitor} busy={Boolean(busy)} />;
+    content = <Start onExample={openExample} onUpload={() => fileRef.current?.click()} onMonitor={openMonitor} busy={Boolean(busy) || readOnly} />;
   } else if (readingHistory) {
     content = livePanel;
   } else if (overview.status === 'loading') {
@@ -669,7 +673,7 @@ export default function App() {
         action={(
           <div className="status-actions">
             {!outdated && <button type="button" className="btn" onClick={() => setSeedsOpen(true)} disabled={Boolean(busy)}>{seeds.length ? `Seeds (${seeds.length})` : 'Add seeds'}</button>}
-            <button type="button" className="btn btn-primary" onClick={() => runAnalyze()} disabled={Boolean(busy) || Boolean(job)}>Analyse now</button>
+            <button type="button" className="btn btn-primary" onClick={() => runAnalyze()} disabled={Boolean(busy) || Boolean(job) || readOnly}>Analyse now</button>
           </div>
         )}
       >
@@ -724,7 +728,7 @@ export default function App() {
               onViewChange={changeView}
               seedSet={seedSet}
               onToggleSeed={toggleSeed}
-              busy={Boolean(busy) || analysingThis}
+              busy={Boolean(busy) || analysingThis || readOnly}
               patternsLead={leads.patterns}
               communitiesLead={leads.communities}
               leadsLoading={leads.wallets.status === 'loading'}
@@ -763,6 +767,7 @@ export default function App() {
         analysingThis={analysingThis}
         monitoring={monitoring}
         health={health}
+        readOnly={readOnly}
         analysed={analysed}
       />
       <input
@@ -801,6 +806,7 @@ export default function App() {
           inbox={monitors.data?.inbox}
           active={monitoring}
           busy={Boolean(busy)}
+          readOnly={readOnly}
           onStart={beginMonitoring}
           onStop={endMonitoring}
           onOpen={(id) => { setMonitorOpen(false); chooseDataset(id); }}
@@ -812,6 +818,7 @@ export default function App() {
           seeds={seeds}
           analysed={analysed}
           busy={Boolean(busy) || analysingThis}
+          readOnly={readOnly}
           unknownSeeds={unknownSeeds}
           onApply={applySeeds}
           onClose={() => setSeedsOpen(false)}

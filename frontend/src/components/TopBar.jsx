@@ -211,6 +211,7 @@ export default function TopBar({
   analysingThis,
   monitoring,
   health,
+  readOnly,
   analysed,
 }) {
   const current = datasets.find((d) => d.dataset_id === datasetId);
@@ -259,7 +260,14 @@ export default function TopBar({
           {health.status === 'error' && (
             <span className="chip chip-bad" role="alert" title="The server did not answer. Start it with ./run.sh; the page reconnects by itself.">Server not reachable</span>
           )}
-          <button type="button" className="btn" onClick={onUploadClick} disabled={working} title="CSV, TSV, JSON, JSON Lines or XML, plain or gzip-compressed">
+          {readOnly && <span className="chip" title="Everything can be looked at. Uploads, analyses, monitoring and changes to the seeds are switched off.">View only</span>}
+          <button
+            type="button"
+            className="btn"
+            onClick={onUploadClick}
+            disabled={working || readOnly}
+            title={readOnly ? 'Switched off in this view-only demo' : 'CSV, TSV, JSON, JSON Lines or XML, plain or gzip-compressed'}
+          >
             Upload
           </button>
           <button type="button" className="btn" onClick={onOpenSeeds} disabled={!datasetId} title={seedCount ? `Known illicit wallets: ${plural(seedCount, 'seed')} in use` : 'Known illicit wallets the analysis starts from'}>
@@ -278,12 +286,12 @@ export default function TopBar({
           <Menu label="More actions for this dataset" icon="dots" title="More" disabled={!current}>
             <ul>
               <li>
-                <button type="button" onClick={onAnalyze} disabled={working || analysing || watched} title={watched ? 'It is analysed again with every arrival' : undefined}>
+                <button type="button" onClick={onAnalyze} disabled={working || analysing || watched || readOnly} title={watched ? 'It is analysed again with every arrival' : undefined}>
                   {analysed ? 'Analyse again' : 'Analyse'}
                 </button>
               </li>
               <li>
-                <button type="button" className="danger" onClick={onDelete} disabled={working || analysingThis || watched} title={watched ? 'Stop monitoring first' : undefined}>
+                <button type="button" className="danger" onClick={onDelete} disabled={working || analysingThis || watched || readOnly} title={watched ? 'Stop monitoring first' : undefined}>
                   Delete dataset
                 </button>
               </li>

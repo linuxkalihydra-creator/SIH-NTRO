@@ -11,7 +11,7 @@ export default function Footer({ overview, health }) {
     <footer className="footer">
       <p>Leads are a starting point for an investigation. They do not prove identity, ownership or a crime.</p>
       <p>
-        Version {made.version || system.version || 'unknown'}, running offline.
+        Version {made.version || system.version || 'unknown'}, {system.read_only ? 'view-only demo' : 'running offline'}.
         {editions.length > 0 && <> Locations from {dbip ? 'DB-IP Lite' : editions.map((item) => item.name).join(' and ')}{built && `, edition of ${built}`}.</>}
         {dbip && <> <a href="https://db-ip.com" rel="noreferrer">IP Geolocation by DB-IP</a>.</>}
         {health.status === 'success' && (system.graph_available

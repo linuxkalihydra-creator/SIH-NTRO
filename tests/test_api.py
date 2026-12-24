@@ -71,6 +71,54 @@ def own_analysis(shared_analysis, monkeypatch):
     return found
 
 
+def test_on_a_public_address_only_the_owner_changes_anything(client, analysed, small_paths, monkeypatch):
+    from backend.api import main
+
+    dataset_id, _ = analysed
+    assert client.get("/unlock", params={"key": ""}).status_code == 403                                    # no key is set: nothing to unlock
+    assert client.get("/health").json()["read_only"] is False
+    monkeypatch.setattr(main, "ADMIN_KEY", "the-key-of-the-owner")
+    assert client.get("/api/health").json()["read_only"] is True
+    assert client.get("/api/overview", params={"dataset_id": dataset_id}).status_code == 200
+    routes = {(method, prefix + route.path) for prefix in ("", "/api") for route in main.router.routes for method in route.methods - {"GET", "HEAD", "OPTIONS"}}
+    assert {("POST", "/api/datasets/upload"), ("DELETE", "/datasets/{dataset_id}"), ("PUT", "/api/datasets/{dataset_id}/seeds"), ("POST", "/monitor")} <= routes
+    for cookie in (None, "a-guess", "schlüssel"):
+        client.cookies.clear()
+        headers = {"Cookie": f"{main.ADMIN_COOKIE}={cookie}".encode()} if cookie else {}
+        for method, path in routes:
+            answer = client.request(method, path.replace("{dataset_id}", dataset_id), headers=headers)
+            assert answer.status_code == 403 and "view-only" in answer.json()["detail"], (method, path)
+    for guess in ("", "a-guess", "schlüssel", "the-key-of-the-owner "):
+        answer = client.get("/unlock", params={"key": guess}, follow_redirects=False)
+        assert answer.status_code == 403 and "set-cookie" not in answer.headers
+
+    answer = client.get("/unlock", params={"key": "the-key-of-the-owner"}, follow_redirects=False)
+    assert answer.status_code == 303 and answer.headers["location"] == "/"
+    assert {"httponly", "samesite=strict"} <= {part.strip().lower() for part in answer.headers["set-cookie"].split(";")}
+    assert client.get("/health").json()["read_only"] is False
+    assert client.request("DELETE", f"/datasets/{_upload(client, small_paths)}").json()["deleted"] is True
+
+
+def test_a_refused_upload_is_not_read(monkeypatch):
+    import asyncio
+
+    from backend.api import main
+
+    monkeypatch.setattr(main, "ADMIN_KEY", "the-key-of-the-owner")
+    sent = []
+
+    async def receive():
+        raise AssertionError("the body was read")
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "method": "POST", "path": "/api/datasets/upload", "raw_path": b"/api/datasets/upload", "root_path": "", "scheme": "http", "query_string": b"",
+             "headers": [(b"content-type", b"multipart/form-data; boundary=x")], "server": ("test", 80), "client": ("test", 1), "http_version": "1.1"}
+    asyncio.run(app(scope, receive, send))
+    assert sent[0]["status"] == 403
+
+
 def test_health_and_ingest(client, small_paths):
     assert client.get("/health").json()["status"] == "ok"
     response = client.post("/ingest", json={"path": str(small_paths["csv"])})
