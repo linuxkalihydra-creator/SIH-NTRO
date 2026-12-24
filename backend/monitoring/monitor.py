@@ -35,6 +35,7 @@ from typing import Any, Callable
 from backend.enrichment.geoip import describe_databases
 from backend.enrichment.service import enrich_dataset
 from backend.ingestion.readers import read_rows
+from backend.ingestion.schema import clean_address
 from backend.ingestion.service import DatasetBuilder
 from backend.monitoring.sources import Batch, FolderSource, ReplaySource
 from backend.pipeline.investigation import Investigation
@@ -171,11 +172,12 @@ class Monitor:
         self.source, self.name = source, name
         self.directory = Path(directory) if directory else None
         self.baseline = baseline
-        self.seeds = [str(seed).strip() for seed in seeds or [] if str(seed).strip()]
+        self.seeds = [name for seed in seeds or [] if (name := clean_address(seed))]
         self.contamination, self.random_state = contamination, random_state
         self.max_transactions, self.poll_seconds = max_transactions, poll_seconds
         self.on_finish = on_finish
         self.builder = DatasetBuilder()
+        self.builder.month_first = getattr(source, "month_first", None)
         self.book = AlertBook(threshold)
         self.alerts: list[dict[str, Any]] = []
         self.investigation: Investigation | None = None
@@ -254,6 +256,7 @@ class Monitor:
         self.batches += 1
         known = len(self.builder.records)
         rejected, rows = self.builder.invalid, self.builder.rows
+        self.builder.learn_dates(row for batch in batches for row in batch.rows)
         for batch in batches:
             before = self.builder.rows, self.builder.invalid, len(self.builder.records)
             for row in batch.rows:
@@ -311,7 +314,7 @@ class Monitor:
 
     def set_seeds(self, seeds: list[str]) -> None:
         """Use another watchlist from the next arrival on. Wallets not in the capture yet stay on it and alert when they appear."""
-        self.seeds = [str(seed).strip() for seed in seeds if str(seed).strip()]
+        self.seeds = [name for seed in seeds if (name := clean_address(seed))]
         if self.investigation is not None:  # those already present are known, not news
             self.book.seen_seeds.update(seed for seed in self.seeds if seed in self.investigation.flows.first_seen)
 

@@ -339,7 +339,7 @@ def detect_rapid_passthrough(flows: FlowIndex, coinjoins: set[str], max_minutes:
                 continue
             amount = sum(value for output, value in received_tx.outputs if output == address)
             spend = flows.next_spend(address, received_tx)
-            if spend is None or spend.index == index or spend.txid in coinjoins or amount <= 0:
+            if spend is None or spend.txid in coinjoins or amount <= 0:
                 continue
             minutes = (spend.ts - received_tx.ts) / 60
             if minutes > max_minutes:

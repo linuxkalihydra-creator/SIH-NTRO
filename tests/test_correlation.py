@@ -2,6 +2,7 @@ import pytest
 
 from backend.correlation.flows import build_flow_index, is_nonstandard_port, service_port
 from backend.correlation.network import ATTRIBUTION_THRESHOLD, build_network_correlation, origin_confidence
+from backend.ml.features import build_wallet_features
 
 
 def _tx(txid, ts, inputs, outputs, input_amounts, output_amounts, src_ip="8.8.8.8", dst_port=8333, asn=15169, country="US", observations=None):
@@ -32,6 +33,17 @@ def test_flow_index_is_chronological_with_aligned_amounts():
     assert flows.next_spend("a", flows.txs[0]).txid == "b"
     assert flows.next_spend("e", flows.txs[0]) is None
     assert flows.is_fresh_output("c", flows.txs[1]) and not flows.is_fresh_output("a", flows.txs[1])
+
+
+def test_change_returned_to_the_payer_is_not_its_own_next_step():
+    flows = build_flow_index([
+        _tx("1", "2024-01-01T00:00:00+00:00", ["payer"], ["shop", "payer"], [1.0], [0.2, 0.8]),
+        _tx("2", "2024-01-03T00:00:00+00:00", ["payer"], ["shop", "payer"], [0.8], [0.3, 0.5]),
+    ])
+    assert flows.next_spend("payer", flows.txs[0]).txid == "2"
+    assert flows.next_spend("payer", flows.txs[1]) is None
+    payer = build_wallet_features(flows, build_network_correlation(flows, set())).set_index("wallet_id").loc["payer"]
+    assert payer["median_holding_hours"] == 48 and payer["quick_spend_ratio"] == 0
 
 
 def test_unaligned_amounts_are_split_evenly():

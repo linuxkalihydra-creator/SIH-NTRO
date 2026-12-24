@@ -5,6 +5,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from backend.monitoring.monitor import Monitor
+from backend.monitoring.sources import Batch, FolderSource, ReplaySource
 from backend.ingestion.service import build_dataset, load_dataset
 from backend.ingestion.timestamps import month_comes_first, parse_timestamp
 
@@ -79,3 +81,24 @@ def test_a_file_in_american_notation_keeps_its_days_in_order(tmp_path):
     assert [record["timestamp"][:10] for record in records] == _days("%Y-%m-%d", 1, 30)
     contradiction, summary = build_dataset([{"timestamp": stamp, "txid": stamp, "input_addresses": "a", "output_addresses": "b"} for stamp in [*_days("%m/%d/%Y", 1, 30), "30/09/2026"]])
     assert len(contradiction) == 30 and summary["invalid_records"] == 1  # refused, not read the other way round
+
+
+def test_a_replay_and_a_monitor_keep_the_order_the_whole_file_uses(tmp_path):
+    path = tmp_path / "us.csv"
+    path.write_text("timestamp,txid,input_addresses,output_addresses,input_amounts,output_amounts\n"
+                    + "".join(f"{stamp},t{number},a{number},b{number},1,0.9\n" for number, stamp in enumerate(_days("%m/%d/%Y %H:%M", 1, 30))), encoding="utf-8")
+    source = ReplaySource(path, history=0.0, batches=30, interval=0)
+    monitor = Monitor(source)
+    assert source.month_first is True and monitor.builder.month_first is True  # the first slice, 09/01/2026, could not tell
+    order = [row["txid"] for batch in source.slices for row in batch.rows]
+    assert order == [f"t{number}" for number in range(30)]
+
+
+def test_a_watched_folder_learns_the_order_from_what_arrives(tmp_path):
+    monitor = Monitor(FolderSource(tmp_path))
+    rows = [{"timestamp": stamp, "txid": f"t{number}", "input_addresses": "a", "output_addresses": "b", "input_amounts": "1", "output_amounts": "0.9"}
+            for number, stamp in enumerate(_days("%m/%d/%Y", 1, 30))]
+    monitor._analyse = lambda *_: []
+    monitor._take([Batch("one.csv", rows)])
+    assert monitor.builder.invalid == 0
+    assert [record["timestamp"][:10] for record in monitor.builder.records.values()] == _days("%Y-%m-%d", 1, 30)

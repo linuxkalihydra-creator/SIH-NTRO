@@ -12,7 +12,9 @@ different ways, so ingestion maps whatever it finds onto one canonical schema:
 * lists may be JSON arrays, Python-style lists, or ``;`` ``|`` ``,`` separated text;
 * inputs/outputs may also be lists of ``{address, amount}`` objects;
 * timestamps may be written in any of the ways listed in ``timestamps.py``;
-* words that stand for "no value" (``N/A``, ``null``, ``nan`` ...) are read as an empty field.
+* words that stand for "no value" (``N/A``, ``null``, ``nan`` ...) are read as an empty field;
+* characters nobody can see (a line break, a zero-width space copied from a web page) are no part of an identifier, and an
+  address or a transaction id in capitals is the same one as in small letters.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from functools import lru_cache
 from dataclasses import dataclass, field
 from ipaddress import ip_address
 from typing import Any
+from unicodedata import category
 
 from backend.ingestion.timestamps import format_timestamp, parse_timestamp
 
@@ -92,6 +95,9 @@ _ALIAS_INDEX: dict[str, str] = {alias: canonical for canonical, aliases in ALIAS
 _KEY_CLEAN = re.compile(r"[^a-z0-9]+")
 _AS_NUMBER = re.compile(r"AS([0-9]{1,10})\b", re.IGNORECASE)
 _PORT = re.compile(r"[0-9]{1,5}")
+_HEX_ID = re.compile(r"[0-9a-fA-F]{64}")
+_BECH32_CAPITALS = ("BC1", "TB1", "BCRT1")
+_INVISIBLE = ("Cc", "Cf", "Cs")  # control characters, format characters (zero width, text direction) and halves of a character
 _QUOTES_WITHOUT_COMMA = re.compile(r"(?<=['\"])\s+(?=['\"])")
 _ADDRESS_KEYS = ("address", "addr", "wallet", "wallet_address", "scriptpubkey_address", "script_pub_key_address", "prev_address", "addresses")
 _NESTED_KEYS = ("prevout", "prev_out", "scriptpubkey", "script_pub_key")
@@ -175,6 +181,26 @@ def is_blank(value: Any) -> bool:
         text = value.strip()
         return not text or (len(text) < 10 and text.lower() in NO_VALUE)
     return isinstance(value, (list, tuple, dict)) and not value
+
+
+def visible(value: Any) -> str:
+    """``value`` as one line of text without characters that nobody can see."""
+    text = str(value).strip()
+    if text.isprintable():
+        return text
+    return " ".join("".join(" " if char.isspace() else char for char in text if char.isspace() or category(char) not in _INVISIBLE).split())
+
+
+def clean_address(value: Any) -> str:
+    """An address as it is named everywhere here. QR codes carry a bech32 address in capitals; it is the same address."""
+    text = visible(value)
+    return text.lower() if text.startswith(_BECH32_CAPITALS) and text.isupper() else text
+
+
+def clean_txid(value: Any) -> str:
+    """A transaction id as it is named everywhere here: hexadecimal digits in small letters."""
+    text = visible(value)
+    return text.lower() if _HEX_ID.fullmatch(text) else text
 
 
 def parse_list(value: Any) -> list[Any]:
@@ -300,7 +326,7 @@ def _party(item: dict[Any, Any], outer: bool = True) -> tuple[str, Any]:
         address = first(("id",))
     if isinstance(address, (list, tuple)):  # older nodes list the addresses of an output, nearly always one
         address = address[0]
-    return "" if _no_wallet(address) else str(address).strip(), amount
+    return "" if _no_wallet(address) else clean_address(address), amount
 
 
 def split_parties(value: Any) -> tuple[list[str], list[Any] | None]:
@@ -312,8 +338,8 @@ def split_parties(value: Any) -> tuple[list[str], list[Any] | None]:
     """
     items = [part for item in parse_list(value) for part in (item if isinstance(item, (list, tuple)) else (item,))]
     if not any(isinstance(item, dict) for item in items):
-        return ["" if _no_wallet(item) else str(item).strip() for item in items], None
-    parties = [_party(item) if isinstance(item, dict) else ("" if _no_wallet(item) else str(item).strip(), None) for item in items]
+        return ["" if _no_wallet(item) else clean_address(item) for item in items], None
+    parties = [_party(item) if isinstance(item, dict) else ("" if _no_wallet(item) else clean_address(item), None) for item in items]
     addresses, amounts = [address for address, _ in parties], [amount for _, amount in parties]
     return addresses, None if all(amount is None for amount in amounts) else [0 if amount is None else amount for amount in amounts]
 
@@ -339,5 +365,5 @@ def address_type(address: str) -> str:
 __all__ = [
     "CANONICAL_FIELDS", "OPTIONAL_EXTRA_FIELDS", "REQUIRED_FIELDS", "ALIASES", "AMOUNT_FIELDS", "SATOSHI", "MAX_BTC", "ColumnMapping",
     "map_columns", "clean_key", "is_blank", "parse_timestamp", "format_timestamp", "parse_list", "parse_amount", "parse_int",
-    "split_endpoint", "split_parties", "address_type",
+    "split_endpoint", "split_parties", "address_type", "visible", "clean_address", "clean_txid",
 ]

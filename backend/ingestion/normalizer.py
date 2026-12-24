@@ -17,8 +17,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from backend.ingestion.schema import (CANONICAL_FIELDS, REQUIRED_FIELDS, SATOSHI, ColumnMapping, format_timestamp, is_blank, map_columns,
-                                      parse_amount, parse_int, parse_list, parse_timestamp, split_endpoint, split_parties)
+from backend.ingestion.schema import (CANONICAL_FIELDS, REQUIRED_FIELDS, SATOSHI, ColumnMapping, clean_txid, format_timestamp, is_blank, map_columns,
+                                      parse_amount, parse_int, parse_list, parse_timestamp, split_endpoint, split_parties, visible)
 
 # Outputs may exceed inputs by floating-point noise only.
 VALUE_TOLERANCE = 1e-8
@@ -64,7 +64,7 @@ def _named(addresses: list[str], amounts: list[float]) -> tuple[list[str], list[
 
 
 def _country(value: Any) -> str:
-    code = "" if value is None else str(value).strip().upper()
+    code = "" if value is None else visible(value).upper()
     return "" if is_blank(code) and code != "NA" else code  # NA is Namibia
 
 
@@ -73,7 +73,7 @@ def _script_type(value: Any) -> str:
     if is_blank(value):
         return ""
     listed = isinstance(value, (list, tuple)) or (isinstance(value, str) and value.strip().startswith("["))
-    return ", ".join(dict.fromkeys(str(item).strip() for item in parse_list(value) if not is_blank(item))) if listed else str(value).strip()
+    return ", ".join(dict.fromkeys(visible(item) for item in parse_list(value) if not is_blank(item))) if listed else visible(value)
 
 
 def normalize_row(raw: dict[str, Any], mapping: ColumnMapping | None = None) -> RowResult:
@@ -89,7 +89,7 @@ def normalize_row(raw: dict[str, Any], mapping: ColumnMapping | None = None) -> 
     value = values.get
     result.missing = [name for name in REQUIRED_FIELDS if is_blank(value(name))]
 
-    txid = "" if is_blank(value("txid")) else str(value("txid")).strip()
+    txid = "" if is_blank(value("txid")) else clean_txid(value("txid"))
     if not txid:
         errors.append("missing_txid")
 
@@ -187,7 +187,7 @@ def normalize_row(raw: dict[str, Any], mapping: ColumnMapping | None = None) -> 
         "script_type": _script_type(value("script_type")),
         "geo_country": _country(value("geo_country")),
         "asn": 0,
-        "behavior_type": "" if is_blank(value("behavior_type")) else str(value("behavior_type")).strip(),
+        "behavior_type": "" if is_blank(value("behavior_type")) else visible(value("behavior_type")),
     }
     try:
         record["asn"] = max(parse_int(value("asn")), 0)

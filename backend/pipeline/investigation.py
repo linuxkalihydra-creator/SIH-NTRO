@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from math import fsum
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 import numpy as np
 import pandas as pd
@@ -33,6 +33,7 @@ from threadpoolctl import threadpool_limits  # comes with scikit-learn
 from backend import __version__
 from backend.correlation.flows import build_flow_index, FlowIndex, service_port, STANDARD_PORTS
 from backend.correlation.network import NetworkCorrelation, build_network_correlation, revise_origins
+from backend.ingestion.schema import clean_address
 from backend.ml.anomaly import DETECTOR_DESCRIPTIONS, DETECTORS, AnomalyEnsemble, ExtremeValueTest
 from backend.ml.entities import (ACTOR_LINK_TEXT, SERVICE_LIMIT, ActorGroups, EntityClustering, cluster_entities, detect_communities, embed_entities,
                                  likely_same_owner, link_actors, service_groups)
@@ -64,6 +65,11 @@ RECIPIENT_ROLES = frozenset({"peel_recipient", "pass_through_recipient", "layeri
 ILLICIT_LABELS = ("RANSOMWARE", "PEELING_CHAIN", "LAYERING_LIKE", "RAPID_TRANSFER", "HIGH_NETWORK_DIVERSITY")
 LICIT_LABELS = ("NORMAL", "EXCHANGE_LIKE")
 PATTERN_LABELS = {"peeling_chain": "PEELING_CHAIN", "layering": "LAYERING_LIKE", "rapid_passthrough": "RAPID_TRANSFER", "coinjoin": "MIXING_LIKE"}
+# The same two groups in the words other labelled datasets use, compared in lower case with "_" for blanks and hyphens.
+ILLICIT_WORDS = {"illicit", "illegal", "suspicious", "malicious", "criminal", "fraud", "fraudulent", "scam", "ransomware", "laundering",
+                 "money_laundering", "darknet", "theft", "true", "yes"}
+LICIT_WORDS = {"licit", "legal", "legitimate", "normal", "benign", "clean", "honest", "ordinary", "false", "no"}
+NEGATIONS = ("non_", "not_", "un")
 PATTERN_NAMES = {"peeling_chain": "Peeling-chain detector", "layering": "Layering (fan-out/fan-in) detector",
                  "rapid_passthrough": "Rapid pass-through detector", "coinjoin": "CoinJoin detector"}
 PATTERN_DESCRIPTIONS = {"peeling_chain": "Chains of small peels with the remainder moving to fresh addresses; strength grows with length and speed.",
@@ -72,6 +78,29 @@ PATTERN_DESCRIPTIONS = {"peeling_chain": "Chains of small peels with the remaind
                         "coinjoin": "Many-input transactions with several equal-value outputs."}
 LEVEL_NAMES = ("CRITICAL", "HIGH", "MEDIUM", "LOW")
 Progress = Callable[[str, float], None]
+
+
+def label_groups(labels: Iterable[str]) -> dict[str, str]:
+    """Label -> ``illicit``, ``ordinary`` or ``other`` (counts neither way), for all labels of one file.
+
+    Numbers mean something only together: 1 against 0 is the usual yes/no, 1 against 2 is how the Elliptic dataset writes illicit and licit.
+    """
+    labels = {str(label) for label in labels if label}
+    groups = {**dict.fromkeys(ILLICIT_LABELS, "illicit"), **dict.fromkeys(LICIT_LABELS, "ordinary")}
+    numbers = {label for label in labels if label.isdecimal()}
+    if numbers in ({"0", "1"}, {"1", "2"}):
+        groups.update({"1": "illicit", "0": "ordinary", "2": "ordinary"})
+
+    def group(label: str) -> str:
+        if label in groups:
+            return groups[label]
+        word = "_".join(label.lower().replace("-", " ").replace("_", " ").split())
+        for negation in NEGATIONS:
+            if word.startswith(negation) and word.removeprefix(negation) in ILLICIT_WORDS:
+                return "ordinary"
+        return "illicit" if word in ILLICIT_WORDS else "ordinary" if word in LICIT_WORDS else "other"
+
+    return {label: group(label) for label in labels}
 
 
 def _levels(scores: np.ndarray) -> dict[str, int]:
@@ -309,7 +338,7 @@ class Investigation(InvestigationViews):
         service_map = {address: value for address, value in zip(addresses, service) if value > 0}
 
         # 1. Downstream taint from the seeds (and the addresses co-owned with them).
-        requested = [str(seed).strip() for seed in seeds if str(seed).strip()]
+        requested = [name for seed in seeds if (name := clean_address(seed))]
         unknown = [seed for seed in dict.fromkeys(requested) if seed not in flows.first_seen]
         hop_own = self._pattern_hop * (1 - SERVICE_DISCOUNT * service)  # a service is not a mule
         # Wallets that move funds as part of an operation: seeds, wallets inside structures, and the wallets
@@ -682,13 +711,13 @@ class Investigation(InvestigationViews):
                              for risk, tx in zip(own, (self.flows.txs[self.flows.by_txid[txid]] for txid in self.transactions.index))])
         high = dict(LEVELS)["HIGH"]
         flagged, reached = own >= high, exposure >= high
-        illicit, ordinary = labels.isin(ILLICIT_LABELS).to_numpy(), labels.isin(LICIT_LABELS).to_numpy()
+        groups = label_groups(labels.unique())
+        illicit, ordinary = ((labels.map(groups) == group).to_numpy() for group in ("illicit", "ordinary"))
 
         def count(mask: np.ndarray) -> dict[str, int]:
             return {"transactions": int(mask.sum()), "flagged": int((mask & flagged).sum()), "reached": int((mask & reached).sum())}
 
-        groups = {**dict.fromkeys(ILLICIT_LABELS, "illicit"), **dict.fromkeys(LICIT_LABELS, "ordinary")}
-        rows = [{"label": label, "group": groups.get(label, "other"), **count((labels == label).to_numpy())} for label in labels.unique() if label]
+        rows = [{"label": label, "group": groups[label], **count((labels == label).to_numpy())} for label in labels.unique() if label]
         order = ("illicit", "other", "ordinary")
         result: dict[str, Any] = {
             "labels_available": True,
@@ -703,7 +732,8 @@ class Investigation(InvestigationViews):
         if illicit.any() and ordinary.any():  # how well the riskiest finding in a transaction ranks illicit ones above ordinary ones
             result["transaction_auc"] = round(float(roc_auc_score(illicit[judged], exposure[judged])), 4)
         detectors = []
-        for kind, label in PATTERN_LABELS.items():
+        # Only labels that name structures can say whether a detector was right.
+        for kind, label in PATTERN_LABELS.items() if labels.isin(list(PATTERN_LABELS.values())).any() else ():
             actual = set(labels.index[labels == label])
             predicted: set[str] = set()
             for pattern in self.patterns.values():
@@ -808,4 +838,4 @@ class Investigation(InvestigationViews):
         return self.wallets[columns].sort_values("risk_score", ascending=False, kind="stable").reset_index(drop=True)
 
 
-__all__ = ["Investigation", "SNAPSHOT_VERSION", "ILLICIT_LABELS", "service_port"]
+__all__ = ["Investigation", "SNAPSHOT_VERSION", "ILLICIT_LABELS", "label_groups", "service_port"]

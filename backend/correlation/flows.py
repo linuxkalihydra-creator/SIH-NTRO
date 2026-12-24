@@ -21,7 +21,7 @@ an address comes before the one that spends from it (:func:`_funding_first`).
 from __future__ import annotations
 
 import os
-from bisect import bisect_left
+from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -143,9 +143,9 @@ class FlowIndex:
     _types: dict[str, str] = field(default_factory=dict)
 
     def next_spend(self, address: str, received: Tx) -> Tx | None:
-        """The first transaction from ``received`` on that spends from ``address``; ``received`` itself when it pays change back to an input."""
+        """The first transaction after ``received`` that spends from ``address``. A payment that returns its change to an input is not its own next step."""
         indices = self.spent.get(address, ())
-        position = bisect_left(indices, received.index)
+        position = bisect_right(indices, received.index)
         return self.txs[indices[position]] if position < len(indices) else None
 
     def is_fresh_output(self, address: str, tx: Tx) -> bool:

@@ -16,9 +16,8 @@ from itertools import islice
 from pathlib import Path
 from typing import Any
 
-from backend.ingestion.normalizer import normalize_row
 from backend.ingestion.readers import is_supported, read_rows
-from backend.ingestion.service import file_sha256
+from backend.ingestion.service import DatasetBuilder, file_sha256
 
 HEAD_BYTES = 4096
 
@@ -99,8 +98,11 @@ class ReplaySource:
 
     def __init__(self, path: str | Path, history: float = 0.25, batches: int = 10, interval: float = 10.0) -> None:
         stamped = []
+        reader = DatasetBuilder()
+        reader.learn_dates(read_rows(path))
+        self.month_first = reader.month_first  # decided by the whole file; the first slice alone may be ambiguous
         for row in read_rows(path):
-            when = normalize_row(row).when
+            when = reader.normalize(row).when
             if when is not None:
                 stamped.append((when.timestamp(), row))
         if not stamped:

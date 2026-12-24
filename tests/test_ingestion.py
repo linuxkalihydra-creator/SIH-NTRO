@@ -138,7 +138,7 @@ def test_unusable_rows_are_rejected_with_reasons_and_examples():
     ])
     assert [record["txid"] for record in records] == ["t1"]
     assert summary["invalid_records"] == 6 and summary["total_records"] == 7
-    assert set(summary["rejected"]) == {"No transaction id", "Timestamp could not be parsed", "No input or output addresses", "Amounts are not numeric",
+    assert set(summary["rejected"]) == {"No transaction id", "Timestamp unreadable or before 2009", "No input or output addresses", "Amounts are not numeric",
                                          "Negative amount or fee", "Row is not a record"}
     assert summary["examples"][0]["row"] == 2 and summary["examples"][0]["problems"] == ["No transaction id"]
 
@@ -281,7 +281,7 @@ def test_an_unusable_file_is_explained(tmp_path):
         "None of its 2 rows could be used: no column was recognised as the transaction id, the time or the wallet addresses. "
         "Columns that mean nothing to this program: name, colour.")
     assert explain("time,hash,vin\n2024-01-01T00:00:00Z,,\nyesterday,ab,a1\n") == (
-        "None of its 2 rows could be used: no transaction id (1), no input or output addresses (1), timestamp could not be parsed (1).")
+        "None of its 2 rows could be used: no transaction id (1), no input or output addresses (1), timestamp unreadable or before 2009 (1).")
     assert explain("time,hash\n2024-01-01T00:00:00Z,ab\n") == (
         "Its only row could not be used: no column was recognised as the wallet addresses.")
     assert explain("time,hash,vin\n") == "The file holds no rows."

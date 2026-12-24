@@ -25,7 +25,7 @@ from typing import Any, Iterable
 
 from backend.ingestion.normalizer import RowResult, normalize_row
 from backend.ingestion.readers import dataset_suffix, detect_format, read_rows
-from backend.ingestion.schema import SATOSHI, ColumnMapping, map_columns
+from backend.ingestion.schema import SATOSHI, ColumnMapping, map_columns, visible
 from backend.ingestion.timestamps import month_comes_first
 
 logger = logging.getLogger(__name__)
@@ -33,12 +33,13 @@ OBSERVATION_KEYS = ("timestamp", "src_ip", "src_port", "dst_ip", "dst_port")
 # Amounts that are all whole numbers and reach this size cannot be BTC: they are satoshis.
 SATOSHI_DETECTION_MINIMUM = 10_000.0
 MAX_EXAMPLES = 25
+MAX_UNMAPPED, MAX_SHOWN = 100, 80  # ignored columns listed in the report, and characters shown of any name
 MANY_SIGHTINGS = 8  # from this many sightings of one transaction on, repeats are looked up in a set instead of a list
 
 REASON_TEXT = {
     "missing_txid": "No transaction id",
     "missing_timestamp": "No timestamp",
-    "invalid_timestamp": "Timestamp unreadable, or from before Bitcoin existed (2009)",
+    "invalid_timestamp": "Timestamp unreadable or before 2009",
     "no_addresses": "No input or output addresses",
     "invalid_amounts": "Amounts are not numeric",
     "negative_amount": "Negative amount or fee",
@@ -62,6 +63,12 @@ REASON_TEXT = {
     "invalid_transaction_size": "Transaction size is not a number (ignored)",
     "conflicting_transaction": "Same txid with different addresses or amounts (first version kept)",
 }
+
+
+def _shown(text: Any) -> str:
+    """A name or an id from the file as the report shows it: printable, on one line and not endless."""
+    text = visible(text)
+    return text if len(text) <= MAX_SHOWN else f"{text[:MAX_SHOWN - 1]}…"
 
 
 class DatasetBuilder:
@@ -103,14 +110,14 @@ class DatasetBuilder:
         if mapping is None:
             mapping = self.mappings[key] = map_columns(raw.keys())
             mapping.month_first = self.month_first
-            self.columns.update(mapping.describe())
-            self.unmapped.update(dict.fromkeys(mapping.unmapped))
+            self.columns.update((_shown(column), canonical) for column, canonical in mapping.describe().items())
+            self.unmapped.update(dict.fromkeys(map(_shown, mapping.unmapped)))
             self.satoshi_declared = self.satoshi_declared or bool(mapping.satoshi)
         return mapping
 
     def _example(self, row: int, reasons: list[str], txid: str = "") -> None:
         if len(self.examples) < MAX_EXAMPLES:
-            self.examples.append({"row": row, "txid": txid, "problems": [REASON_TEXT.get(reason, reason) for reason in reasons]})
+            self.examples.append({"row": row, "txid": _shown(txid), "problems": [REASON_TEXT.get(reason, reason) for reason in reasons]})
 
     def learn_dates(self, rows: Iterable[Any]) -> None:
         """Find out from the rows whether the file writes the day or the month first; stops as soon as that is clear."""
@@ -215,6 +222,7 @@ class DatasetBuilder:
                 else "satoshi (declared by column name)" if self.satoshi_declared else "BTC")
 
         stamps = [record["timestamp"] for record in records]
+        unmapped = list(self.unmapped)
         summary = {
             "total_records": self.rows,
             "valid_records": len(records),
@@ -230,7 +238,7 @@ class DatasetBuilder:
             "warnings": {REASON_TEXT.get(reason, reason): count for reason, count in self.warnings.most_common()},
             "examples": self.examples,
             "column_mapping": self.columns,
-            "unmapped_columns": list(self.unmapped),
+            "unmapped_columns": [*unmapped[:MAX_UNMAPPED], *([f"… and {len(unmapped) - MAX_UNMAPPED:,} more"] if len(unmapped) > MAX_UNMAPPED else [])],
             "amount_unit": unit,
             "time_range": [min(stamps), max(stamps)] if stamps else None,
         }

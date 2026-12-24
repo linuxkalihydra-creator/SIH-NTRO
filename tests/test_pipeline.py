@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from backend.pipeline.investigation import SNAPSHOT_VERSION, Investigation
+from backend.pipeline.investigation import SNAPSHOT_VERSION, Investigation, label_groups
 from backend.pipeline.orchestrator import AnalysisOrchestrator
 
 SIGNAL_NAMES = ("anomaly", "pattern", "taint", "network")
@@ -208,3 +208,30 @@ def test_a_laundering_operator_is_never_called_a_service(csv_result):
     actors = [investigation.actor_alert(actor_id) for actor_id in investigation.actor_frame.index]
     services = [actor for actor in actors if actor["service"]]
     assert services and all(actor["service_score"] >= 0.5 and not actor["patterns"] for actor in services)
+
+
+@pytest.mark.parametrize("labels, expected", [
+    (["RANSOMWARE", "NORMAL", "MIXING_LIKE", ""], ["illicit", "ordinary", "other"]),
+    (["Illicit", "licit", "unknown"], ["illicit", "ordinary", "other"]),
+    (["non-illicit", "Not Suspicious", "Money Laundering"], ["ordinary", "ordinary", "illicit"]),
+    (["1", "0"], ["illicit", "ordinary"]), (["1", "2"], ["illicit", "ordinary"]),  # yes/no, and the Elliptic dataset
+    (["1", "2", "3"], ["other"] * 3), (["1"], ["other"]),                          # class numbers nobody explained
+])
+def test_labels_of_other_datasets_are_understood(labels, expected):
+    groups = label_groups(labels)
+    assert [groups[label] for label in labels if label] == expected
+
+
+def test_foreign_labels_do_not_make_the_detectors_look_wrong(small_paths, tmp_path):
+    with small_paths["csv"].open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    column = next(name for name in rows[0] if name in ("behavior_type", "label"))
+    for row in rows:
+        row[column] = {"NORMAL": "licit", "EXCHANGE_LIKE": "licit", "MIXING_LIKE": "unknown"}.get(row[column], "illicit")
+    path = tmp_path / "foreign.csv"
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, rows[0])
+        writer.writeheader()
+        writer.writerows(rows)
+    evaluation = _run(path, tmp_path).evaluation
+    assert evaluation["detectors"] == [] and evaluation["illicit"]["transactions"] and evaluation["transaction_auc"] > 0.9

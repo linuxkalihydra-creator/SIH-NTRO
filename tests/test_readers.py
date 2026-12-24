@@ -10,7 +10,7 @@ import time
 import pytest
 
 from backend.ingestion.readers import read_json, read_rows
-from backend.ingestion.schema import parse_amount, parse_int, parse_list, split_parties
+from backend.ingestion.schema import clean_address, clean_txid, parse_amount, parse_int, parse_list, split_parties
 from backend.ingestion.service import build_dataset, load_dataset
 
 FIRST = {"timestamp": "2026-09-01T10:30:00Z", "src_ip": "8.8.8.8", "dst_ip": "1.1.1.1", "src_port": 40000, "dst_port": 8333, "txid": "t1",
@@ -140,6 +140,18 @@ def test_placeholders_are_not_values():
     assert records[1]["geo_country"] == "NA" and records[1]["asn"] == 0  # Namibia is a country
     (mined,), _ = build_dataset([{**SECOND, "input_addresses": ["coinbase"], "input_amounts": [1.19]}])
     assert mined["input_addresses"] == [] and mined["output_addresses"] == ["e"] and mined["fee"] == 0
+
+
+def test_what_nobody_can_see_is_no_part_of_an_id():
+    address = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+    copies = (address.upper(), f"\ufeff{address}\n", f"{address[:8]}\u200b{address[8:]}")                             # from a QR code, a file, a web page
+    assert [clean_address(copy) for copy in copies] == [address] * 3 and clean_txid("AB" * 32) == "ab" * 32
+    assert clean_address("1BoatSLRHtKNngkdXEeobR76b53LETtpyT") == "1BoatSLRHtKNngkdXEeobR76b53LETtpyT"              # older addresses tell capitals apart
+    assert clean_txid("Tx\t7\r\nA") == "Tx 7 A" and clean_address("wallet  7") == "wallet  7"
+    records, summary = build_dataset([{**FIRST, "txid": "\u200b"}, {**FIRST, "behavior_type": "peeling\ud800 chain", "no\ud800te": 1, **{f"extra {number}": 1 for number in range(120)}}])
+    assert summary["rejected"] == {"No transaction id": 1} and records[0]["behavior_type"] == "peeling chain"
+    assert summary["unmapped_columns"][:2] == ["note", "extra 0"] and summary["unmapped_columns"][-1] == "… and 21 more"
+    json.dumps([records, summary], ensure_ascii=False).encode("utf-8")                                              # half a character would stop this
 
 
 def test_an_unnamed_wallet_leaves_the_other_amounts_where_they_belong():
