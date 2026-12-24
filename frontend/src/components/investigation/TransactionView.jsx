@@ -155,6 +155,7 @@ export default function TransactionView({ datasetId, id, refresh, onSelect, seed
   const inputs = asArray(d.inputs);
   const outputs = asArray(d.outputs);
   const sightings = asArray(d.observations).filter((observation) => observation.src_ip).length;
+  const listeningPort = Number(listensOnSource(d) ? d.src_port : d.dst_port);
 
   return (
     <ApiState
@@ -224,7 +225,7 @@ export default function TransactionView({ datasetId, id, refresh, onSelect, seed
                   ['Fee rate', isNum(d.fee_rate) && d.fee_rate > 0 ? `${fmtNum(d.fee_rate, 1)} sat/vB` : null, 'Fee divided by the transaction size'],
                   ['Size', Number(d.size) > 0 ? `${fmtInt(Number(d.size))} vB` : null],
                   ['Script type', d.script_type || null],
-                  ['Listening port', Number(d.dst_port) > 0 ? `${d.dst_port}${isStandardPort(d.dst_port) ? '' : ' (non-standard)'}` : null],
+                  ['Listening port', listeningPort > 0 ? `${listeningPort}${isStandardPort(listeningPort) ? '' : ' (non-standard)'}` : null],
                   ['Sightings', isNum(d.relay_count) ? fmtInt(d.relay_count) : null],
                 ]}
               />

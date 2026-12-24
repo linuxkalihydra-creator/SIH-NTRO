@@ -290,10 +290,10 @@ function depthChoices(focusType, mode) {
 function graphCaption(focusType, mode, depth) {
   if (focusType === 'wallet') {
     if (mode === 'downstream') {
-      return `Follows the largest outputs forward in time for up to ${TRACE_HOPS[depth] || 3} hops (three per step). The trace stops at service-like wallets: a service pools the funds of many users, so following it further says nothing about this money.`;
+      return `Follows the largest outputs forward in time for up to ${TRACE_HOPS[depth] || 3} hops. The trace stops at service-like wallets: a service pools the funds of many users, so following it further says nothing about this money.`;
     }
     if (mode === 'upstream') {
-      return `Follows the largest inputs backward in time for up to ${TRACE_HOPS[depth] || 3} hops (three per step). The trace stops at service-like wallets, which pool the funds of many users.`;
+      return `Follows the largest inputs backward in time for up to ${TRACE_HOPS[depth] || 3} hops. The trace stops at service-like wallets, which pool the funds of many users.`;
     }
     return depth > 1
       ? 'Every transaction this wallet took part in, then the riskiest transactions of the wallets it dealt with. IPs are shown for the wallet’s own transactions.'

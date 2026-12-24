@@ -14,6 +14,9 @@ const FAMILIES = [
 
 const STAGES = { ingest: 'reading the file', enrich: 'locating the IPs', analyse: 'the analysis', graph: 'writing to Neo4j', outputs: 'writing the exports', save: 'storing the results' };
 
+/** What a habit says in this capture, where it is not rare enough to count in full (weight from 0 to 1). */
+const weightText = (weight) => (weight === 0 ? 'too common here to be evidence' : `common here, so counted at ${fmtPct(weight)}`);
+
 function KeyFigures({ items }) {
   const rows = items.filter((item) => item && item[1] !== null && item[1] !== undefined);
   if (!rows.length) return null;
@@ -238,6 +241,11 @@ export default function ModelsSection({ overview, open, onToggle }) {
           ['Mean origin confidence', isNum(network.mean_origin_confidence) ? fmtPct(network.mean_origin_confidence) : null],
           ['Relay nodes identified', isNum(network.relay_nodes) ? fmtInt(network.relay_nodes) : null,
             'IPs that mostly pass on transactions first seen elsewhere; what they announce first is not attributed'],
+          ['Non-standard ports', network.nonstandard_port_share > 0
+            ? `${fmtPct(network.nonstandard_port_share, 1)} of transactions${network.ports_count < 1 ? ` (${weightText(network.ports_count)})` : ''}` : null,
+            'Evidence only as far as they are the exception: in full up to a quarter of the capture, not at all from a half on'],
+          ['Rotation across networks', network.rotation_counts < 1 ? weightText(network.rotation_counts) : null,
+            'Evidence only as far as it is the exception among the operators who broadcast often enough to show it'],
         ]}
       />
     ),
