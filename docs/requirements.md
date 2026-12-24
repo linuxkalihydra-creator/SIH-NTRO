@@ -48,7 +48,7 @@ Without `uv`, replace `uv run python` with `.venv/bin/python`. Results are from 
 | Requirement | Where |
 |---|---|
 | "Workable complete offline solution for linux platform" | `bash run.sh`. For a machine without internet, `scripts/make_offline_bundle.sh` packs everything into one archive |
-| "Working prototype (code repo) with ingestion, correlation, and AI/ML model" | `backend/ingestion/`, `backend/correlation/`, `backend/ml/`, with 213 automated tests (three of them need a running Neo4j) |
+| "Working prototype (code repo) with ingestion, correlation, and AI/ML model" | `backend/ingestion/`, `backend/correlation/`, `backend/ml/`, with 365 automated tests (three of them need a running Neo4j) |
 | "Short technical write-up: approach, model choice, and explain ability method" | [`technical-writeup.md`](technical-writeup.md), about three pages. The formulas are in the annex [`methods.md`](methods.md) |
 | "Dashboard/visualization showing flagged entities and evidence for each flag" | The dashboard, and a printable case report (button *Report*) |
 

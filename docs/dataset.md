@@ -39,13 +39,13 @@ those ten columns is fully supported.
 
 | Format | Accepted layouts |
 |---|---|
-| CSV / TSV | Delimiter `,` tab `;` or `\|`, detected from the header line |
-| JSON | A top-level array, an object wrapping the list under `transactions` / `records` / `data` / ..., or JSON Lines (`.jsonl`, `.ndjson`) |
-| XML | Any element that carries a transaction id is a record, whatever its tag or depth. List fields may be nested elements, repeated tags or attributes |
+| CSV / TSV | Delimiter `,` tab `;` or `\|`. The header may stand below a title, comments, blank lines or Excel's `sep=;`, within the first 30 lines, and may begin with `#` |
+| JSON | A top-level array, an object with the list under any key (also a few levels deep, as in `{"result": {"transactions": [...]}}`), or JSON Lines (`.jsonl`, `.ndjson`) |
+| XML | Any element that carries a transaction id is a record, whatever its tag or depth. List fields may be nested elements, repeated tags or attributes. The `txid` inside an input or output names the transaction it spends and does not start a record |
 
-Every format may be gzip-compressed (`.csv.gz`, `.json.gz`, `.xml.gz`). Files
-are parsed as a stream, row by row, so the raw document is never held in memory;
-only the merged transactions are.
+Text may be UTF-8 or UTF-16. Every format may be gzip-compressed (`.csv.gz`,
+`.json.gz`, `.xml.gz`). Files are parsed as a stream, row by row, so the raw
+document is never held in memory; only the merged transactions are.
 
 ### Tolerant parsing
 
@@ -54,23 +54,56 @@ it finds onto the schema and reports what it did.
 
 - **Column names** are matched case-insensitively against an alias table:
   `tx_hash`, `hash`, `transaction_id` → `txid`; `source_ip`, `peer_ip`, `saddr`
-  → `src_ip`; `inputs`, `vin`, `from_addresses` → `input_addresses`; and so on
-  (`backend/ingestion/schema.py`). `ip:port` in one column is split.
-- **Lists** may be JSON arrays, Python-style lists, or text separated by `;`,
-  `|` or `,`. Inputs and outputs may also be lists of
-  `{"address": ..., "amount": ...}` objects.
-- **Timestamps** may be ISO-8601 (with `Z` or an offset), `YYYY-MM-DD HH:MM:SS`
-  style text, or Unix epochs in seconds, milliseconds, microseconds or
-  nanoseconds. Everything is stored as UTC.
+  → `src_ip`; `inputs`, `vin`, `from_addresses` → `input_addresses`; also the
+  names Wireshark and Zeek use, such as `frame.time_epoch`, `tcp.srcport` and
+  `id.orig_h` (`backend/ingestion/schema.py`). `ip:port` in one column is split.
+- **Lists** may be JSON arrays, lists as Python, NumPy or PostgreSQL print them,
+  or text separated by `;`, `|` or `,`. Inputs and outputs may also be lists of
+  objects: `{"address": ..., "amount": ...}`, or the shapes of Bitcoin Core
+  (`value` next to `scriptPubKey.address`) and Esplora (`prevout`).
 - **Amounts** are BTC. A `_sat` / `_satoshi` suffix on the column name marks
   satoshis. Without it, a file whose amounts are all whole numbers reaching
   10,000 is recognised as satoshis and converted.
+- **Nothing** may be written as an empty field, `N/A`, `null`, `none`, `nan`,
+  `-` or `?`. In a list of wallets, `coinbase`, `unknown`, `nonstandard` and
+  `OP_RETURN` name no wallet either: such an entry is left out, and its amount
+  still counts for the fee. Read as an id, `N/A` would be one wallet that deals
+  with everybody.
+- **Ids** are taken as written, without characters nobody can see (a line break,
+  a zero-width space copied from a web page). An address in capitals, as QR codes
+  carry it, and a transaction id in capitals are the same as in small letters.
+  This also holds for the seed wallets.
+
+#### Timestamps
+
+| Written as | Example |
+|---|---|
+| ISO-8601, with `Z`, an offset or neither | `2026-09-01T10:30:00.123+05:30`, `2026-09-01 10:30` |
+| Unix epoch in seconds, milliseconds, microseconds or nanoseconds | `1788258600`, `1788258600.25`, `1788258600123` |
+| Digits only | `20260901`, `20260901103000` |
+| Numbers with `-`, `/` or `.`, on a 24- or 12-hour clock | `01/09/2026 10:30`, `1.9.26 10:30 PM` |
+| Month names | `1 Sep 2026`, `Sep  1, 2026 10:30:00.123456 IST` (Wireshark), `Tue, 01 Sep 2026 10:30:00 +0530` |
+
+A date and its time may stand in two columns. Everything is stored as UTC, and a
+time without a zone is taken as UTC. `IST` is Indian Standard Time.
+
+`01/09/2026` is the 1st of September in India and the 9th of January in the
+United States. One row cannot tell, so **the order is settled once for the whole
+file**: by the rows that can only be read one way (`30/09/2026`), else by the
+reading that gives the shorter capture, else the day comes first. A row that
+contradicts the rest of its file is rejected and not guessed.
+
+A clock that shows only the minute, the hour or the block gives many
+transactions the same time. They are then read in the order the money moves: the
+payment into an address comes before the payment out of it.
 
 ### What is rejected, and what is repaired
 
 | Problem | Outcome |
 |---|---|
-| No transaction id, no usable timestamp, no addresses, non-numeric or negative amounts | Row rejected, counted by reason |
+| No transaction id, no addresses, non-numeric or negative amounts | Row rejected, counted by reason |
+| No timestamp, one that cannot be read, or one before 2009 or after 2099 | Row rejected. A probe whose clock fell back to 1970 would stretch the capture over half a century |
+| A line cut off in the middle, or an entry that is no record | That line rejected, the rest of the file is read |
 | Exact repeat of a sighting | Dropped as a duplicate |
 | Same `txid` with different addresses or amounts | First version kept, conflict counted |
 | Invalid IP or port | Row kept without that value |
@@ -81,6 +114,17 @@ it finds onto the schema and reports what it did.
 The counts, example row numbers, the column mapping that was applied and the
 unmapped columns are returned by `GET /ingestion` and shown in the dashboard's
 data-quality panel.
+
+### Labels
+
+`behavior_type` is never shown to the models. When it is there, the dashboard
+uses it to say how many of the illicit transactions lead to a finding, and how
+many of the ordinary ones. Besides the labels of the synthetic capture below it
+understands the usual words of other labelled datasets: `illicit` / `licit`,
+`suspicious` / `normal`, `fraud`, `true` / `false`, `1` / `0`, and `1` / `2` as in
+the Elliptic dataset. A label that says neither, such as `unknown`, counts
+neither way. Precision and recall of the structure detectors are given only when
+the labels name structures.
 
 ### GeoIP
 

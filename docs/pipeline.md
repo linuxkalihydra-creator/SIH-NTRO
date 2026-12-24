@@ -83,7 +83,7 @@ To check the results:
 | Command | What it measures |
 |---|---|
 | `uv run python scripts/evaluate_models.py` | The bundled capture against its ground truth, in detail |
-| `uv run python scripts/benchmark.py` | The same metrics over 10 independently generated captures |
+| `uv run python scripts/benchmark.py` | The same metrics over 10 independently generated captures. `--jobs 2` analyses two at a time, which halves the wait but makes the run times it prints meaningless |
 | `uv run python scripts/benchmark.py --seeds --scale 25000 50000 100000` | Run time by dataset size |
 | `uv run python scripts/stress_test.py` | Captures from a second, independent generator, with honest look-alikes |
 | `uv run python scripts/ablation.py` | What each part contributes: one is taken out at a time |

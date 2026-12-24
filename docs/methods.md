@@ -22,6 +22,9 @@ measurements and references behind it. Every constant named here can be found in
 transaction is usually seen several times, from several IPs. Rows with one TXID are therefore merged into one
 transaction with a list of sightings, in time order.
 
+**A coarse clock.** Many captures are stamped to the minute, the hour or the block, so several steps of a chain carry the
+same time. Among equal times, the transaction that pays an address is read before the one that spends from it.
+
 **Origin inference.** A transaction enters the network at its creator's node and is passed on seconds later, so the
 creator is usually seen first (the first-seen heuristic of Koshy et al. and Biryukov et al.). That fails whenever the
 creator's link was not monitored, so every origin gets a confidence:
@@ -206,6 +209,9 @@ CRITICAL ≥ 80,  HIGH ≥ 60,  MEDIUM ≥ 35,  otherwise LOW
   by definition.
 - **Gate.** An odd wallet with nothing else against it stays a low-priority lead. The same oddness on a wallet tied to a
   structure counts in full.
+- **What everybody does marks nobody.** A non-standard port and rotation across networks are evidence only as far as they
+  are the exception. They count in full while up to a quarter of the capture shows them, and not at all from a half on. In
+  a testnet capture every node listens on port 18333, and that says nothing about any of them.
 - **Inheritance.** A wallet takes on evidence from wallets of the same owner (× 0.8) or operator (× 0.6), scaled by the
   share of the group that is implicated and in full from a quarter. A few tainted deposits therefore never condemn the
   thousands of addresses of an exchange.
@@ -375,9 +381,9 @@ Nine captures, three of each kind:
 | Payment processor forwarding invoices within minutes | 18 | 0 | 18 |
 | Four purchases in a day, each from the change of the last | 18 | 0 | 5 |
 
-Of 54,673 uninvolved wallets and 26,988 uninvolved transactions, none reached HIGH. 25 wallets and 58 transactions
-reached MEDIUM. A payment processor cannot be told apart from a
-collection point for mules by its transactions alone. It is therefore reported at MEDIUM, with exactly that explanation.
+Of 54,673 uninvolved wallets and 26,988 uninvolved transactions, none reached HIGH. 24 wallets and 52 transactions
+reached MEDIUM. A payment processor cannot be told apart from a collection point for mules by its transactions alone. It
+is therefore reported at MEDIUM, with exactly that explanation.
 
 ### Is the confidence right?
 
@@ -390,7 +396,7 @@ Leads of captures the model has never seen, from both generators:
 | Actors | main | 99% / 100% (35) | 98% / 99% (138) | 56% / 51% (87) |
 | Actors | second | 99% / 100% (23) | 89% / 100% (37) | 32% / 7% (85) |
 | Transactions | main | 99% / 99% (320) | 96% / 96% (122) | 31% / 31% (121) |
-| Transactions | second | 99% / 100% (314) | 96% / 100% (42) | 15% / 14% (112) |
+| Transactions | second | 99% / 100% (314) | 96% / 100% (42) | 15% / 14% (111) |
 
 The number of leads is in brackets. At HIGH and CRITICAL the figure can be taken at its word, and if anything it is too
 modest. At MEDIUM it is too confident, most of all on the second generator. The order is still right: a lead that says

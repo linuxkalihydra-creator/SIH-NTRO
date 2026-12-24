@@ -9,6 +9,8 @@ The platform is one FastAPI process. Start it with `./run.sh` (or
 - Every analysis route takes the dataset as a `dataset_id` query parameter.
   Datasets never mix: each has its own folder, snapshot and Neo4j subgraph.
 - Responses are JSON unless stated otherwise, and are gzip-compressed above 2 KB.
+- Ids stand in the path percent-encoded. Some captures use ids with a slash:
+  `node/7` is requested as `/wallets/node%2F7`.
 - Errors use the usual codes: `400` unusable file, `404` unknown dataset or
   identifier, `409` dataset not analysed yet (or already being analysed or
   monitored), `422` invalid parameters. `detail` says what is wrong in a
@@ -81,7 +83,7 @@ Main keys of the overview:
 | Key | Content |
 |---|---|
 | `stats` | what the capture holds: transactions, network observations, wallets, IPs, entities, actors, `suggested_links`, communities, time range, total value |
-| `network` | observations, multi-observed transactions, share attributed to an origin IP, mean origin confidence, `revised_origins` (transactions whose creator was heard only after somebody else), relay nodes, `standard_ports` |
+| `network` | observations, multi-observed transactions, share attributed to an origin IP, mean origin confidence, `revised_origins` (transactions whose creator was heard only after somebody else), relay nodes, `standard_ports`, `nonstandard_port_share`, and what such ports and rotation across networks count as evidence in this capture (`ports_count`, `rotation_counts`: 1 in full, 0 not at all because most of the capture shows them) |
 | `entity_links`, `actor_links` | how many links each ownership heuristic / actor rule produced |
 | `risk_distribution`, `transaction_risk_distribution`, `actor_risk_distribution`, `ip_risk_distribution` | counts per level |
 | `flagged_actors` | actors at HIGH or above: `total`, and `without_seed` (operations nobody had reported) |
@@ -89,7 +91,7 @@ Main keys of the overview:
 | `models` | every model with what it does and how much it flagged |
 | `timeline` | transactions, value and HIGH-or-above transactions per bucket; buckets start on the hour (or at 00:00 UTC) and state their length in `seconds` |
 | `geography` | the 20 origin countries and networks with the most HIGH-or-above transactions, plus `country_count`, `asn_count` and `attributed` (how many transactions the figures cover) |
-| `evaluation` | only for datasets with `behavior_type` labels: for `illicit` and `ordinary` transactions how many are `flagged` themselves and how many are `reached` (they, or a wallet taking part, are a finding at HIGH or above), the same per label in `labels`, and precision and recall of each pattern detector in `detectors` |
+| `evaluation` | only for datasets with `behavior_type` labels: for `illicit` and `ordinary` transactions how many are `flagged` themselves and how many are `reached` (they, or a wallet taking part, are a finding at HIGH or above), the same per label in `labels`, and precision and recall of each pattern detector in `detectors` (empty when the labels do not name structures). [`dataset.md`](dataset.md#labels) lists the labels that are understood |
 | `provenance` | what a reader needs to repeat the analysis: platform version, settings, GeoIP edition |
 | `ingestion` | same content as `/ingestion` |
 | `stage_seconds`, `processing_seconds` | run time per stage and in total, saving included |
