@@ -1,5 +1,7 @@
 import csv
 import io
+import re
+import shutil
 import time
 
 import pytest
@@ -24,8 +26,7 @@ def _upload(client, small_paths, key="csv"):
     return response.json()["dataset_id"]
 
 
-@pytest.fixture
-def analysed(client, small_paths, monkeypatch):
+def _analyse(client, small_paths, monkeypatch):
     """Upload and analyse the small dataset (graph persistence stubbed out) and return its id and seeds."""
     _stub_neo4j(monkeypatch)
     dataset_id = _upload(client, small_paths)
@@ -35,13 +36,119 @@ def analysed(client, small_paths, monkeypatch):
     return dataset_id, seeds
 
 
+@pytest.fixture(scope="module")
+def shared_analysis(small_paths, tmp_path_factory):
+    """One analysed dataset for all the tests that only read it."""
+    from backend.api import main
+    from backend.ingestion.dataset_store import DatasetStore
+
+    store = DatasetStore(tmp_path_factory.mktemp("shared") / "uploads")
+    main.app.state.dataset_store = store
+    with pytest.MonkeyPatch.context() as patch:
+        found = _analyse(TestClient(app), small_paths, patch)
+    return store, dict(main._cache), found
+
+
+@pytest.fixture
+def analysed(shared_analysis):
+    """The shared analysis: its dataset id and seeds. Tests using it must not change it."""
+    from backend.api import main
+
+    store, cache, found = shared_analysis
+    main.app.state.dataset_store = store
+    main._cache.update(cache)
+    return found
+
+
+@pytest.fixture
+def own_analysis(shared_analysis, monkeypatch):
+    """A copy of the shared analysis on disk, for tests that change or delete it."""
+    from backend.api import main
+
+    _stub_neo4j(monkeypatch)
+    store, _, found = shared_analysis
+    shutil.copytree(store.directory(found[0]), main._dataset_store().directory(found[0]))
+    return found
+
+
+def test_on_a_public_address_only_the_owner_changes_anything(client, analysed, small_paths, monkeypatch):
+    from backend.api import main
+
+    dataset_id, _ = analysed
+    assert client.get("/unlock", params={"key": ""}).status_code == 403                                    # no key is set: nothing to unlock
+    assert client.get("/health").json()["read_only"] is False and client.get("/health").json()["public"] is False
+    monkeypatch.setattr(main, "ADMIN_KEY", "the-key-of-the-owner")
+    assert client.get("/api/health").json()["read_only"] is True and client.get("/health").json()["public"] is True
+    assert client.get("/api/overview", params={"dataset_id": dataset_id}).status_code == 200
+    routes = {(method, prefix + route.path) for prefix in ("", "/api") for route in main.router.routes for method in route.methods - {"GET", "HEAD", "OPTIONS"}}
+    assert {("POST", "/api/datasets/upload"), ("DELETE", "/datasets/{dataset_id}"), ("PUT", "/api/datasets/{dataset_id}/seeds"), ("POST", "/monitor")} <= routes
+    for cookie in (None, "a-guess", "schlüssel"):
+        client.cookies.clear()
+        headers = {"Cookie": f"{main.ADMIN_COOKIE}={cookie}".encode()} if cookie else {}
+        for method, path in routes:
+            answer = client.request(method, path.replace("{dataset_id}", dataset_id), headers=headers)
+            assert answer.status_code == 403 and "view-only" in answer.json()["detail"], (method, path)
+    for guess in ("", "a-guess", "schlüssel", "the-key-of-the-owner "):
+        answer = client.get("/unlock", params={"key": guess}, follow_redirects=False)
+        assert answer.status_code == 403 and "set-cookie" not in answer.headers
+
+    answer = client.get("/unlock", params={"key": "the-key-of-the-owner"}, follow_redirects=False)
+    assert answer.status_code == 303 and answer.headers["location"] == "/"
+    assert {"httponly", "samesite=strict"} <= {part.strip().lower() for part in answer.headers["set-cookie"].split(";")}
+    assert client.get("/health").json()["read_only"] is False and client.get("/health").json()["public"] is True  # others still see what is added
+    assert client.request("DELETE", f"/datasets/{_upload(client, small_paths)}").json()["deleted"] is True
+
+
+def test_a_refused_upload_is_not_read(monkeypatch):
+    import asyncio
+
+    from backend.api import main
+
+    monkeypatch.setattr(main, "ADMIN_KEY", "the-key-of-the-owner")
+    sent = []
+
+    async def receive():
+        raise AssertionError("the body was read")
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "method": "POST", "path": "/api/datasets/upload", "raw_path": b"/api/datasets/upload", "root_path": "", "scheme": "http", "query_string": b"",
+             "headers": [(b"content-type", b"multipart/form-data; boundary=x")], "server": ("test", 80), "client": ("test", 1), "http_version": "1.1"}
+    asyncio.run(app(scope, receive, send))
+    assert sent[0]["status"] == 403
+
+
 def test_health_and_ingest(client, small_paths):
     assert client.get("/health").json()["status"] == "ok"
     response = client.post("/ingest", json={"path": str(small_paths["csv"])})
     assert response.status_code == 200 and response.json()["records"] == 1500
     summary = response.json()["summary"]
     assert summary["rows"] > 1500 and summary["column_mapping"]["txid"] == "txid" and summary["amount_unit"] == "BTC"
-    assert client.post("/ingest", json={"path": "missing.csv"}).status_code == 404
+    assert client.post("/ingest", json={"path": str(small_paths["csv"].parent / "missing.csv")}).status_code == 404
+
+
+def test_only_the_data_folder_can_be_read_by_path(client, small_paths, tmp_path, monkeypatch):
+    monkeypatch.setenv("DATA_ROOTS", str(tmp_path / "data"))
+    (tmp_path / "data").mkdir()
+    escape = tmp_path / "data" / ".." / "secret.csv"
+    (tmp_path / "secret.csv").write_text("timestamp,txid\n", encoding="utf-8")
+    link = tmp_path / "data" / "link.csv"
+    link.symlink_to(tmp_path / "secret.csv")
+    for path in ("/etc/passwd", str(small_paths["csv"]), str(escape), str(link), "run.sh"):
+        for route in ("/ingest", "/datasets", "/analyze"):
+            assert client.post(route, json={"path": path}).status_code == 403, (route, path)
+    (tmp_path / "data" / "ok.csv").write_bytes(small_paths["csv"].read_bytes())
+    assert client.post("/datasets", json={"path": str(tmp_path / "data" / "ok.csv")}).status_code == 200
+
+
+def test_text_from_the_traffic_cannot_become_a_spreadsheet_formula():
+    from backend.pipeline.exports import write_csv
+
+    buffer = io.StringIO()
+    write_csv(buffer, ["wallet", "amount"], [['=HYPERLINK("http://x")', -1.5], ["@SUM(A1)", 2], ["bc1qok", 0.1], ["-2+3", "+1"]])
+    rows = list(csv.reader(io.StringIO(buffer.getvalue())))
+    assert rows[1:] == [["'=HYPERLINK(\"http://x\")", "-1.5"], ["'@SUM(A1)", "2"], ["bc1qok", "0.1"], ["'-2+3", "'+1"]]
 
 
 def test_every_route_is_also_served_under_the_api_prefix(client, analysed):
@@ -68,7 +175,10 @@ def test_overview_and_ranked_leads(client, analysed):
     assert overview["stats"]["transactions"] == 1500 and overview["graph_available"] is False
     assert overview["stage_seconds"]["analyse"] > 0 and overview["ingestion"]["invalid_records"] == 0
     alerts = client.get("/alerts", params={"dataset_id": dataset_id, "limit": 20}).json()
-    assert [alert["rank"] for alert in alerts] == list(range(1, 21))
+    assert [alert["rank"] for alert in alerts] == [0, 0, *range(1, 19)]  # the seeds were known before; leads are numbered from 1
+    actors = client.get("/alerts/actors", params={"dataset_id": dataset_id, "limit": 500}).json()
+    flagged = [actor for actor in actors if actor["risk_score"] >= 60]
+    assert overview["flagged_actors"] == {"total": len(flagged), "without_seed": sum(actor["seed_wallets"] == 0 for actor in flagged)}
     assert alerts[0]["is_seed"] and alerts[0]["risk_level"] == "CRITICAL" and alerts[0]["confidence"] == 1.0
     for alert in alerts:
         assert abs(sum(alert["contributions"].values()) - alert["risk_score"]) < 0.05
@@ -187,8 +297,40 @@ def test_search_exports_and_reports(client, analysed):
     assert client.get(f"/report/pattern/{seeds[0]}", params={"dataset_id": dataset_id}).status_code == 404
 
 
-def test_changing_seeds_rescores_and_persists(client, analysed):
+def test_case_report_is_served_as_a_page_that_can_run_nothing(client, analysed):
     dataset_id, seeds = analysed
+    response = client.get("/report/case.html", params={"dataset_id": dataset_id, "leads": 2})
+    assert response.status_code == 200 and response.headers["content-type"].startswith("text/html")
+    assert response.headers["content-security-policy"].startswith("default-src 'none'")
+    assert "Case report: transactions.csv" in response.text and seeds[0] in response.text
+    actor = client.get("/alerts/actors", params={"dataset_id": dataset_id, "limit": 1}).json()[0]["actor_id"]
+    assert f"actor {actor}" in client.get("/report/case.html", params={"dataset_id": dataset_id, "actor_id": actor}).text
+    assert client.get("/report/case.html", params={"dataset_id": dataset_id, "actor_id": "A99999"}).status_code == 404
+    assert client.get("/report/case.html", params={"dataset_id": dataset_id, "leads": 0}).status_code == 422
+
+
+def test_the_api_reference_loads_nothing_from_the_internet(client):
+    """FastAPI's default page fetches Swagger UI from a public server and would stay blank on an offline machine."""
+    page = client.get("/docs")
+    assert page.status_code == 200 and "default-src 'self'" in page.headers["content-security-policy"]
+    loaded = re.findall(r'(?:src|href)="([^"]+)"', page.text)
+    assert len(loaded) >= 2 and all(address.startswith("/") and not address.startswith("//") for address in loaded) and "http" not in page.text
+    assert [client.get(address).status_code for address in loaded if address.startswith("/docs/")] == [200, 200]
+    assert "/analyze" in client.get("/openapi.json").json()["paths"] and client.get("/redoc").status_code == 404
+
+
+def test_uploads_have_a_size_limit(client, small_paths, monkeypatch):
+    assert client.get("/health").json()["max_upload_mb"] == 4096
+    monkeypatch.setenv("MAX_UPLOAD_MB", "0")
+    assert client.get("/health").json()["max_upload_mb"] == 0
+    with small_paths["csv"].open("rb") as handle:
+        response = client.post("/datasets/upload", files={"file": ("transactions.csv", handle, "text/csv")})
+    assert response.status_code == 400 and "larger than" in response.text
+    assert client.get("/datasets").json() == []
+
+
+def test_changing_seeds_rescores_and_persists(client, own_analysis):
+    dataset_id, seeds = own_analysis
     before = client.get("/overview", params={"dataset_id": dataset_id}).json()["risk_distribution"]
     response = client.put(f"/datasets/{dataset_id}/seeds", json={"seed_wallets": seeds + ["not_in_dataset"]})
     assert response.status_code == 200
@@ -213,6 +355,11 @@ def test_changing_seeds_rescores_and_persists(client, analysed):
     assert store.load_seeds(dataset_id) is None
     main._cache.clear()
     assert client.get("/overview", params={"dataset_id": dataset_id}).json()["seeds"] == seeds[:1]
+    # An analysis by another version cannot be opened, but analysing again without naming seeds keeps its seeds.
+    store.save_snapshot(dataset_id, {"version": 0, "seeds": seeds})
+    main._cache.clear()
+    assert "another version" in client.get("/overview", params={"dataset_id": dataset_id}).json()["detail"]
+    assert client.post("/analyze", json={"dataset_id": dataset_id}).json()["overview"]["seeds"] == seeds
 
 
 def test_background_analysis_reports_progress(client, small_paths, monkeypatch):
@@ -241,14 +388,32 @@ def test_failed_analysis_is_reported(client, tmp_path, monkeypatch):
     dataset_id = response.json()["dataset_id"]
     assert client.post("/analyze", json={"dataset_id": dataset_id}).status_code == 400
     metadata = client.get(f"/datasets/{dataset_id}").json()
-    assert metadata["status"] == "failed" and "No valid records" in metadata["error_message"]
+    assert metadata["status"] == "failed" and metadata["error_message"] == "The file holds no rows."
     assert client.get(f"/datasets/{dataset_id}/progress").json()["status"] == "failed"
 
 
-def test_datasets_can_be_deleted(client, analysed):
-    dataset_id, _ = analysed
+def test_datasets_can_be_deleted(client, own_analysis):
+    dataset_id, _ = own_analysis
+    assert client.get("/overview", params={"dataset_id": dataset_id}).status_code == 200
     assert client.delete(f"/datasets/{dataset_id}").json() == {"dataset_id": dataset_id, "deleted": True}
     assert client.get(f"/datasets/{dataset_id}").status_code == 404
     assert client.get("/overview", params={"dataset_id": dataset_id}).status_code == 404
     assert dataset_id not in {item["dataset_id"] for item in client.get("/datasets").json()}
     assert client.delete(f"/datasets/{dataset_id}").status_code == 404
+
+
+def test_the_example_is_added_once_with_its_known_wallets(client, small_paths, tmp_path, monkeypatch):
+    from backend.api import main
+    from backend.ingestion.dataset_store import DatasetStore
+
+    monkeypatch.setattr(main.app.state, "dataset_store", DatasetStore(tmp_path / "uploads"), raising=False)
+    monkeypatch.setattr(main, "EXAMPLE_FILE", small_paths["csv"])
+    monkeypatch.setattr(main, "EXAMPLE_SEEDS", small_paths["seeds"])
+    first, second = client.post("/datasets/example"), client.post("/datasets/example")
+    assert first.status_code == 201 and first.json()["seed_wallets"] == small_paths["seeds"].read_text().split()
+    assert second.json()["dataset_id"] == first.json()["dataset_id"] and len(client.get("/datasets").json()) == 1
+    # Deleting it removes the copy, never the file that came with the program.
+    client.delete(f"/datasets/{first.json()['dataset_id']}")
+    assert client.get("/datasets").json() == [] and small_paths["csv"].is_file()
+    monkeypatch.setattr(main, "EXAMPLE_FILE", tmp_path / "missing.csv")
+    assert client.post("/datasets/example").status_code == 404

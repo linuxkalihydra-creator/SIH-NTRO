@@ -30,12 +30,7 @@ step 1/6 "Generating the synthetic capture (seed 42: identical to the committed 
 "${RUN[@]}" python scripts/generate_dataset.py --records 10000 --seed 42 --output-dir "$DATA_DIR"
 
 step 2/6 "Offline GeoIP"
-if ls "$PROJECT_DIR"/data/geoip/*.mmdb >/dev/null 2>&1; then
-  echo "Using $(ls "$PROJECT_DIR"/data/geoip/*.mmdb | tr '\n' ' ')"
-else
-  echo "No database yet: downloading DB-IP Lite once (needs internet)..."
-  "${RUN[@]}" python scripts/download_geoip.py || echo "Download failed; continuing with the dataset's own country/ASN columns."
-fi
+"${RUN[@]}" python -m backend.enrichment.geoip
 
 step 3/6 "Running the analysis pipeline"
 "${RUN[@]}" python scripts/run_analysis.py --input "$DATA_DIR/transactions.csv" --seeds "$DATA_DIR/seed_wallets.txt" --output-dir "$OUTPUT_DIR"

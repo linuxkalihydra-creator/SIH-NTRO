@@ -42,7 +42,7 @@ function FlowTable({ caption, rows, onSelect, seedSet }) {
           render: (r) => (
             <span className="id-cell">
               <EntityLink type="wallet" id={r.wallet_id} level={r.risk_level} onSelect={onSelect} />
-              {seedSet.has(String(r.wallet_id)) && <span className="seed-tag">SEED</span>}
+              {seedSet.has(String(r.wallet_id)) && <span className="seed-tag">seed</span>}
             </span>
           ),
         },
@@ -58,7 +58,9 @@ function FlowTable({ caption, rows, onSelect, seedSet }) {
 
 const ROLE_HINT = {
   'first seen': 'The earliest sighting: the inferred origin of the transaction',
-  'origin announcing again': 'The first-seen IP announcing the same transaction again',
+  'origin, heard late': 'Heard after another relay, but this is an IP the operator of the wallet is known to broadcast from',
+  'relay heard first': 'The earliest sighting, but it has no other tie to the wallet: it passed the transaction on',
+  'origin announcing again': 'The origin IP announcing the same transaction again',
   relay: 'A later sighting from another IP: a node passing the transaction on',
 };
 
@@ -85,7 +87,7 @@ function NetworkTab({ detail, onSelect }) {
   if (!origin.ip && !observations.some((observation) => observation.src_ip)) {
     return <p className="muted small">No source IP was recorded for this transaction, so there is no network evidence to show.</p>;
   }
-  const lead = isNum(origin.lead_seconds) ? `${fmtNum(origin.lead_seconds, 2)} s ahead of the next relay` : 'no later relay to compare with';
+  const lead = isNum(origin.late_seconds) ? `heard ${fmtNum(origin.late_seconds, 2)} s after another relay` : isNum(origin.lead_seconds) ? `${fmtNum(origin.lead_seconds, 2)} s ahead of the next relay` : 'no later relay to compare with';
   return (
     <div className="stack">
       <div className="origin-box">
@@ -98,14 +100,14 @@ function NetworkTab({ detail, onSelect }) {
           </span>
         </div>
         <div className="origin-facts">
-          <ConfidenceMeter value={origin.confidence} label="Origin confidence" />
-          <span><span className="muted">Lead time</span> <strong>{lead}</strong></span>
+          <ConfidenceMeter value={origin.confidence} label="Origin confidence" title="How sure it is that this IP created the transaction, from its lead over the other sightings" />
+          <span><span className="muted">Timing</span> <strong>{lead}</strong></span>
           <span><span className="muted">Sightings</span> <strong>{fmtInt(origin.observations ?? observations.length)}</strong></span>
         </div>
         {origin.explanation && <p className="small">{origin.explanation}</p>}
       </div>
 
-      <h4>Every sighting of this transaction <span className="muted small">— earliest first</span></h4>
+      <h4>Every sighting of this transaction, earliest first</h4>
       {observations.length ? (
         <DataTable
           caption="Network observations of this transaction"
@@ -113,17 +115,17 @@ function NetworkTab({ detail, onSelect }) {
           columns={[
             { key: 'time', label: 'Seen at (UTC)', sort: (o) => o.timestamp, defaultDir: 'asc', render: (o) => <span className="nowrap">{fmtTime(o.timestamp)}</span> },
             { key: 'delta', label: 'After first', className: 'num', sort: (o) => o.seconds_after_first, defaultDir: 'asc', render: (o) => (o.seconds_after_first > 0 ? `+${fmtNum(o.seconds_after_first, 2)} s` : '—') },
-            { key: 'from', label: 'Announced by', sort: (o) => o.src_ip, render: (o) => <Endpoint ip={o.src_ip} port={o.src_port} onSelect={onSelect} listening={listensOnSource(o)} /> },
-            { key: 'to', label: 'To', sort: (o) => o.dst_ip, render: (o) => <Endpoint ip={o.dst_ip} port={o.dst_port} listening={!listensOnSource(o)} /> },
-            { key: 'where', label: 'Country · network', sort: (o) => o.country, render: (o) => <Where country={o.country} asn={o.asn} org={o.as_org} /> },
             {
               key: 'role',
               label: 'Role',
               sort: (o) => o.role,
               render: (o) => (
-                <span className={`chip chip-small${o.role === 'first seen' ? ' chip-accent' : ' chip-muted'}`} title={ROLE_HINT[o.role]}>{o.role || '—'}</span>
+                <span className={`chip chip-small${o.role === 'first seen' || o.role === 'origin, heard late' ? ' chip-accent' : ' chip-muted'}`} title={ROLE_HINT[o.role]}>{o.role || '—'}</span>
               ),
             },
+            { key: 'from', label: 'Announced by', sort: (o) => o.src_ip, render: (o) => <Endpoint ip={o.src_ip} port={o.src_port} onSelect={onSelect} listening={listensOnSource(o)} /> },
+            { key: 'where', label: 'Country and network', className: 'cell-network', sort: (o) => o.country, render: (o) => <Where country={o.country} asn={o.asn} org={o.as_org} /> },
+            { key: 'to', label: 'To', sort: (o) => o.dst_ip, render: (o) => <Endpoint ip={o.dst_ip} port={o.dst_port} listening={!listensOnSource(o)} /> },
             {
               key: 'relay',
               label: 'Relays others',
@@ -153,6 +155,7 @@ export default function TransactionView({ datasetId, id, refresh, onSelect, seed
   const inputs = asArray(d.inputs);
   const outputs = asArray(d.outputs);
   const sightings = asArray(d.observations).filter((observation) => observation.src_ip).length;
+  const listeningPort = Number(listensOnSource(d) ? d.src_port : d.dst_port);
 
   return (
     <ApiState
@@ -167,14 +170,14 @@ export default function TransactionView({ datasetId, id, refresh, onSelect, seed
         score={d.risk_score}
         level={d.risk_level}
         confidence={d.confidence}
+        rank={d.rank}
         chips={(
           <>
-            {isNum(d.rank) && <span className="chip chip-small chip-muted">rank #{fmtInt(d.rank)}</span>}
             {d.timestamp && <span className="chip chip-small chip-muted">{fmtTime(d.timestamp)} UTC</span>}
             {isNum(d.total_output) && <span className="chip chip-small">{fmtBtc(d.total_output)}</span>}
             {d.src_ip && (
-              <button type="button" className="chip chip-small chip-button" onClick={() => onSelect({ type: 'ip', id: String(d.src_ip) })} title="Open the IP this transaction was first seen from">
-                first seen from {d.src_ip}{d.country ? ` · ${d.country}` : ''}
+              <button type="button" className="chip chip-small chip-button" onClick={() => onSelect({ type: 'ip', id: String(d.src_ip) })} title="Open the IP this transaction came from, as far as its sightings show">
+                Origin IP {d.src_ip}{d.country ? ` (${d.country})` : ''}
               </button>
             )}
           </>
@@ -192,23 +195,23 @@ export default function TransactionView({ datasetId, id, refresh, onSelect, seed
         tabs={[
           {
             id: 'flow',
-            label: 'Inputs / outputs',
+            label: 'Inputs and outputs',
             count: inputs.length + outputs.length,
             render: () => (
               <div className="flow-grid">
                 <div>
-                  <h4>{plural(d.input_count ?? inputs.length, 'input')} · {fmtBtc(d.total_input)}</h4>
+                  <h4>{plural(d.input_count ?? inputs.length, 'input')}, {fmtBtc(d.total_input)}</h4>
                   <FlowTable caption="Inputs" rows={inputs} onSelect={onSelect} seedSet={seedSet} />
                 </div>
                 <div>
-                  <h4>{plural(d.output_count ?? outputs.length, 'output')} · {fmtBtc(d.total_output)}</h4>
+                  <h4>{plural(d.output_count ?? outputs.length, 'output')}, {fmtBtc(d.total_output)}</h4>
                   <FlowTable caption="Outputs" rows={outputs} onSelect={onSelect} seedSet={seedSet} />
                 </div>
               </div>
             ),
           },
           { id: 'network', label: 'Network', count: sightings, render: () => <NetworkTab detail={d} onSelect={onSelect} /> },
-          { id: 'patterns', label: 'Patterns', count: asArray(d.patterns).length, render: () => <PatternList patterns={d.patterns} onSelect={onSelect} emptyText="Not part of any detected structure." /> },
+          { id: 'patterns', label: 'Structures', count: asArray(d.patterns).length, render: () => <PatternList patterns={d.patterns} onSelect={onSelect} emptyText="Not part of any detected structure." /> },
           {
             id: 'details',
             label: 'Details',
@@ -216,14 +219,13 @@ export default function TransactionView({ datasetId, id, refresh, onSelect, seed
               <KeyValues
                 items={[
                   ['Time (UTC)', d.timestamp ? fmtTime(d.timestamp) : null],
-                  ['Inputs / outputs', `${fmtInt(d.input_count ?? inputs.length)} / ${fmtInt(d.output_count ?? outputs.length)}`],
                   ['Total in', isNum(d.total_input) ? fmtBtc(d.total_input) : null],
                   ['Total out', isNum(d.total_output) ? fmtBtc(d.total_output) : null],
                   ['Fee', isNum(d.fee) ? fmtBtc(d.fee) : null],
                   ['Fee rate', isNum(d.fee_rate) && d.fee_rate > 0 ? `${fmtNum(d.fee_rate, 1)} sat/vB` : null, 'Fee divided by the transaction size'],
                   ['Size', Number(d.size) > 0 ? `${fmtInt(Number(d.size))} vB` : null],
                   ['Script type', d.script_type || null],
-                  ['Listening port', Number(d.dst_port) > 0 ? `${d.dst_port}${isStandardPort(d.dst_port) ? '' : ' (non-standard)'}` : null],
+                  ['Listening port', listeningPort > 0 ? `${listeningPort}${isStandardPort(listeningPort) ? '' : ' (non-standard)'}` : null],
                   ['Sightings', isNum(d.relay_count) ? fmtInt(d.relay_count) : null],
                 ]}
               />

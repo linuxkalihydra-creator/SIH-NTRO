@@ -1,5 +1,7 @@
 .git
 .venv
+.tools
+.deps
 **/__pycache__
 **/*.pyc
 .pytest_cache
@@ -8,7 +10,9 @@ frontend/node_modules
 frontend/dist
 data/raw
 data/processed
-data/geoip
+# The bundled DB-IP Lite databases (.mmdb.xz) belong in the image; databases added by hand may not be redistributed.
+data/geoip/*.mmdb
+data/inbox
 data/mock_uploads
 wheelhouse
 offline-bundle

@@ -16,6 +16,9 @@ htmlcov/
 # Virtual environments
 .venv/
 
+# uv and Python fetched by run.sh on a machine without a suitable Python
+.tools/
+
 # Node dependencies and logs. The built dashboard (frontend/dist) IS committed:
 # FastAPI serves it, so an offline deployment needs no Node.js.
 node_modules/
@@ -30,8 +33,10 @@ dist-ssr/
 # Runtime data written by the app and pipeline (uploads, snapshots, analysis output)
 data/raw/uploads/
 data/processed/
+data/inbox/
 
-# Local GeoIP databases (downloaded by scripts/download_geoip.py; MaxMind's licence forbids redistribution)
+# GeoIP databases added locally: newer DB-IP downloads, or GeoLite2 (MaxMind's licence forbids redistribution).
+# The bundled DB-IP Lite databases are the .mmdb.xz files, which ARE committed (CC BY 4.0).
 data/geoip/*.mmdb
 
 # Air-gap bundle build output

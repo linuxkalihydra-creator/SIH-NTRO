@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,6 +16,12 @@ from backend.ingestion.readers import SUFFIX_FORMATS, dataset_suffix
 SNAPSHOT_NAME = "analysis.json.gz"
 LEGACY_SNAPSHOT_NAME = "analysis.json"
 SEEDS_NAME = "seeds.json"
+MAX_UPLOAD_MB = 4096  # default of $MAX_UPLOAD_MB
+
+
+def max_upload_mb() -> int:
+    """The largest upload this service accepts, in MB."""
+    return int(os.getenv("MAX_UPLOAD_MB", str(MAX_UPLOAD_MB)))
 
 
 class DatasetStore:
@@ -107,8 +114,13 @@ class DatasetStore:
             if isinstance(content, (bytes, bytearray)):
                 destination.write_bytes(content)
             else:
+                allowed = max_upload_mb() << 20
                 with destination.open("wb") as handle:  # streamed in chunks: large captures never sit in memory
-                    shutil.copyfileobj(content, handle, length=1 << 20)
+                    while chunk := content.read(1 << 20):
+                        allowed -= len(chunk)
+                        if allowed < 0:
+                            raise ValueError(f"The file is larger than the {max_upload_mb()} MB this service accepts.")
+                        handle.write(chunk)
             size = destination.stat().st_size
             if not size:
                 raise ValueError("Uploaded dataset is empty.")
@@ -116,6 +128,16 @@ class DatasetStore:
             shutil.rmtree(directory, ignore_errors=True)
             raise
         return self._new(safe_name, format_name, size, destination, dataset_id)
+
+    def register_live(self, name: str) -> dict[str, Any]:
+        """An empty dataset that a monitor fills: its rows are appended to ``source.jsonl`` as they arrive."""
+        dataset_id = f"dataset_{uuid4().hex}"
+        directory = self._directory(dataset_id)
+        directory.mkdir(parents=True, exist_ok=False)
+        destination = directory / "source.jsonl"
+        destination.touch()
+        self._new(name, "json", 0, destination, dataset_id)
+        return self.update(dataset_id, live=True, status="monitoring", analysis_status="monitoring")
 
     def _write_metadata(self, metadata: dict[str, Any]) -> None:
         directory = self._directory(metadata["dataset_id"])

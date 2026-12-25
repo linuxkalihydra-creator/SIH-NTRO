@@ -4,7 +4,7 @@
 investigator can query with Cypher::
 
     (:Wallet)-[:INPUT_FROM {amount}]->(:Transaction)-[:OUTPUT_TO {amount}]->(:Wallet)
-    (:Transaction)-[:OBSERVED_IN {confidence, attributed}]->(:IP)      first-seen relay (inferred origin)
+    (:Transaction)-[:OBSERVED_IN {confidence, attributed}]->(:IP)      inferred origin (usually the IP seen first)
     (:Transaction)-[:RELAYED_BY {delay}]->(:IP)                        later relays
     (:Wallet)-[:BROADCAST_FROM {count}]->(:IP)                         attributed spending footprint
     (:Wallet)-[:BELONGS_TO]->(:Entity)-[:PART_OF]->(:Actor)
@@ -204,7 +204,7 @@ class Neo4jClient:
                 links["OBSERVED_IN"].append({"source": tx.txid, "target": tx.src_ip,
                                              "props": {"confidence": round(origin.confidence, 3), "attributed": origin.attributed, "port": tx.dst_port}})
             seen = {tx.src_ip}
-            for observation in tx.observations[1:]:
+            for observation in tx.observations:
                 if observation.src_ip and observation.src_ip not in seen:
                     seen.add(observation.src_ip)
                     links["RELAYED_BY"].append({"source": tx.txid, "target": observation.src_ip, "props": {"delay": round(observation.ts - tx.observations[0].ts, 3)}})

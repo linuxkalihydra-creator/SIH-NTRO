@@ -1,26 +1,35 @@
 """Offline GeoIP country and ASN resolution.
 
 Every lookup reads a local MaxMind-format ``.mmdb`` file with the ``geoip2``
-package; nothing touches the network. Two open databases work out of the box:
+package; nothing touches the network. In order of preference:
 
-* **DB-IP Lite** (CC BY 4.0, no account) - fetched once by ``scripts/download_geoip.py``;
-* **MaxMind GeoLite2** - ``GeoLite2-Country.mmdb`` / ``GeoLite2-ASN.mmdb`` placed in ``data/geoip/``.
+* **MaxMind GeoLite2** - ``GeoLite2-Country.mmdb`` / ``GeoLite2-ASN.mmdb`` placed in ``data/geoip/`` by hand;
+* **DB-IP Lite**, current edition - fetched by ``scripts/download_geoip.py``;
+* **DB-IP Lite**, bundled - ``data/geoip/*.mmdb.xz`` ships with the project (CC BY 4.0), so GeoIP works on
+  the first run. It is read straight into memory: nothing is unpacked, and a read-only folder is fine.
 
 Paths come from the constructor argument, then ``$GEOIP_COUNTRY_DB`` /
-``$GEOIP_ASN_DB``, then the first database found in ``data/geoip/``. When no
-database is present, or an IP is not in it, the dataset's own ``geo_country`` /
-``asn`` values are kept and marked as coming from the dataset. A legacy
+``$GEOIP_ASN_DB``, then the first of the above found in ``data/geoip/``. When an
+IP is not in the database, the dataset's own ``geo_country`` / ``asn`` values are
+kept and marked as coming from the dataset. A legacy
 ``[{"ip": ..., "country": ..., "asn": ...}]`` JSON file is still accepted.
 
 Each distinct IP is resolved once, however many rows mention it.
+
+``python -m backend.enrichment.geoip [IP ...]`` names the databases in use and looks up addresses.
 """
 
 from __future__ import annotations
 
+import io
 import json
 import logging
+import lzma
 import os
+import sys
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from functools import lru_cache
 from ipaddress import ip_address
 from pathlib import Path
 from typing import Any
@@ -29,10 +38,13 @@ logger = logging.getLogger(__name__)
 
 COUNTRY_DB_ENV = "GEOIP_COUNTRY_DB"
 ASN_DB_ENV = "GEOIP_ASN_DB"
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_COUNTRY_DB = "data/geoip/GeoLite2-Country.mmdb"
 DEFAULT_ASN_DB = "data/geoip/GeoLite2-ASN.mmdb"
-COUNTRY_CANDIDATES = (DEFAULT_COUNTRY_DB, "data/geoip/dbip-country-lite.mmdb")
-ASN_CANDIDATES = (DEFAULT_ASN_DB, "data/geoip/dbip-asn-lite.mmdb")
+BUNDLED_COUNTRY_DB = "data/geoip/dbip-country-lite.mmdb.xz"
+BUNDLED_ASN_DB = "data/geoip/dbip-asn-lite.mmdb.xz"
+COUNTRY_CANDIDATES = (DEFAULT_COUNTRY_DB, "data/geoip/dbip-country-lite.mmdb", BUNDLED_COUNTRY_DB)
+ASN_CANDIDATES = (DEFAULT_ASN_DB, "data/geoip/dbip-asn-lite.mmdb", BUNDLED_ASN_DB)
 SOURCE_DATASET = "dataset"
 SOURCE_UNRESOLVED = "unresolved"
 
@@ -41,9 +53,35 @@ def _configured(db_path: str | Path | None, env: str, candidates: tuple[str, ...
     if db_path or os.getenv(env):
         return Path(db_path or os.getenv(env))
     for candidate in candidates:
-        if Path(candidate).exists():
-            return Path(candidate)
+        for path in (Path(candidate), PROJECT_ROOT / candidate):  # the project's own folder also works from another directory
+            if path.exists():
+                return path
     return Path(candidates[0])
+
+
+class _NamedBytes(io.BytesIO):
+    """An in-memory database file; the reader wants a file name for its messages."""
+
+    def __init__(self, content: bytes, name: str) -> None:
+        super().__init__(content)
+        self.name = name
+
+
+@lru_cache(maxsize=2)
+def _unpacked(path: str, modified: int) -> bytes:
+    """Contents of an ``.xz`` database, kept in memory so repeated analyses do not decompress it again."""
+    with lzma.open(path) as handle:
+        return handle.read()
+
+
+def _open_reader(path: Path) -> Any:
+    import geoip2.database
+    import maxminddb
+
+    if path.suffix.lower() != ".xz":
+        return geoip2.database.Reader(str(path))
+    content = _unpacked(str(path), path.stat().st_mtime_ns)
+    return geoip2.database.Reader(_NamedBytes(content, path.name), mode=maxminddb.MODE_FD)
 
 
 def country_db_path(db_path: str | Path | None = None) -> Path:
@@ -94,11 +132,9 @@ class _Database:
         self.table: dict[str, dict[str, Any]] = {}
         if not path.exists():
             return
-        if path.suffix.lower() == ".mmdb":
+        if path.name.lower().endswith((".mmdb", ".mmdb.xz")):
             try:
-                import geoip2.database
-
-                self.reader = geoip2.database.Reader(str(path))
+                self.reader = _open_reader(path)
             except Exception as exc:  # unreadable or corrupt file, or geoip2 missing: stay in fallback mode
                 logger.warning("%s database %s could not be opened: %s", kind, path, exc)
             return
@@ -122,6 +158,15 @@ class _Database:
             return "local_geoip" if self.kind == "country" else "local_asn"
         return "dbip" if str(self.reader.metadata().database_type).lower().startswith("dbip") else "geolite2"
 
+    def describe(self) -> dict[str, Any] | None:
+        """Which database this is and when it was built (goes into the case report), or None without one."""
+        if self.reader is None:
+            return {"name": "local lookup table", "file": self.path.name, "built": None} if self.table else None
+        metadata = self.reader.metadata()
+        names = {"dbip-country-lite": "DB-IP Lite (country)", "dbip-asn-lite (compat=geolite2-asn)": "DB-IP Lite (ASN)", "dbip-asn-lite": "DB-IP Lite (ASN)"}
+        return {"name": names.get(str(metadata.database_type).lower(), str(metadata.database_type)), "file": self.path.name,
+                "built": datetime.fromtimestamp(metadata.build_epoch, tz=timezone.utc).date().isoformat()}
+
     def close(self) -> None:
         if self.reader is not None:
             self.reader.close()
@@ -139,6 +184,9 @@ class IpResolver:
     @property
     def available(self) -> bool:
         return self.country.available or self.asn.available
+
+    def describe(self) -> dict[str, Any]:
+        return {"country": self.country.describe(), "asn": self.asn.describe()}
 
     def lookup(self, ip: str) -> IpInfo:
         ip = str(ip or "").strip()
@@ -230,5 +278,29 @@ def resolve_country_fallback(record: dict[str, Any], geoip_db_path: str | Path |
         adapter.close()
 
 
-__all__ = ["IpInfo", "IpResolver", "GeoIPAdapter", "country_db_path", "asn_db_path", "ip_scope", "resolve_country_fallback",
+def describe_databases(country_db: str | Path | None = None, asn_db: str | Path | None = None) -> dict[str, Any]:
+    """Name, file and build date of the GeoIP databases an analysis would use now."""
+    resolver = IpResolver(country_db, asn_db)
+    try:
+        return resolver.describe()
+    finally:
+        resolver.close()
+
+
+def main(addresses: list[str]) -> None:
+    resolver = IpResolver()
+    for kind, item in resolver.describe().items():
+        print(f"{kind}: {item['name']}, built {item['built'] or 'unknown'} ({item['file']})" if item else f"{kind}: no database; the column of the dataset is used")
+    for address in addresses:
+        found = resolver.lookup(address)
+        where = " ".join(filter(None, (found.country, f"AS{found.asn}" if found.asn else "", found.as_org)))
+        print(f"{address}: {where or ('not in the database' if found.scope == 'global' else f'{found.scope} address')}")
+    resolver.close()
+
+
+__all__ = ["IpInfo", "IpResolver", "describe_databases", "GeoIPAdapter", "country_db_path", "asn_db_path", "ip_scope", "resolve_country_fallback",
            "SOURCE_DATASET", "SOURCE_UNRESOLVED", "COUNTRY_DB_ENV", "ASN_DB_ENV"]
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

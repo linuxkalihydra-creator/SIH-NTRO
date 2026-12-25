@@ -17,8 +17,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from backend.ingestion.schema import (CANONICAL_FIELDS, REQUIRED_FIELDS, SATOSHI, ColumnMapping, format_timestamp, is_blank, map_columns,
-                                      parse_amount, parse_int, parse_list, parse_timestamp, split_endpoint, split_parties)
+from backend.ingestion.schema import (CANONICAL_FIELDS, REQUIRED_FIELDS, SATOSHI, ColumnMapping, clean_txid, format_timestamp, is_blank, map_columns,
+                                      parse_amount, parse_int, parse_list, parse_timestamp, split_endpoint, split_parties, visible)
 
 # Outputs may exceed inputs by floating-point noise only.
 VALUE_TOLERANCE = 1e-8
@@ -35,23 +35,45 @@ class RowResult:
     max_amount: float = 0.0
 
 
-def _amounts(values: list[Any], satoshi: bool) -> list[float]:
-    numbers = [parse_amount(value) for value in values]
+def _amounts(values: list[Any], satoshi: bool, warnings: list[str]) -> list[float]:
+    numbers = [0.0 if is_blank(value) else parse_amount(value) for value in values]
+    if any(is_blank(value) for value in values):
+        warnings.append("blank_amount")
     return [number * SATOSHI for number in numbers] if satoshi else numbers
 
 
-def _align(addresses: list[str], amounts: list[float], side: str, warnings: list[str]) -> list[float]:
+def _align(addresses: list[str], amounts: list[float], side: str, warnings: list[str]) -> tuple[list[str], list[float]]:
     """Give every address an amount; a mismatched list is treated as a total and split evenly."""
-    if len(amounts) == len(addresses):
-        return amounts
-    if not addresses:
-        return amounts
+    if len(amounts) != len(addresses):
+        addresses = [address for address in addresses if address]  # perhaps only the wallets that have a name got an amount
+    if len(amounts) == len(addresses) or not addresses:
+        return addresses, amounts
     if amounts:
         warnings.append(f"{side}_amounts_not_aligned")
-        share = sum(amounts) / len(addresses)
-        return [share] * len(addresses)
+        return addresses, [sum(amounts) / len(addresses)] * len(addresses)
     warnings.append(f"missing_{side}_amounts")
-    return [0.0] * len(addresses)
+    return addresses, [0.0] * len(addresses)
+
+
+def _named(addresses: list[str], amounts: list[float]) -> tuple[list[str], list[float]]:
+    """Without the inputs or outputs whose wallet the file does not name."""
+    if all(addresses) and len(addresses) == len(amounts):
+        return addresses, amounts
+    pairs = [(address, amount) for address, amount in zip(addresses, amounts) if address]
+    return [address for address, _ in pairs], [amount for _, amount in pairs]
+
+
+def _country(value: Any) -> str:
+    code = "" if value is None else visible(value).upper()
+    return "" if is_blank(code) and code != "NA" else code  # NA is Namibia
+
+
+def _script_type(value: Any) -> str:
+    """One name, or the different ones when the file gives a type per output."""
+    if is_blank(value):
+        return ""
+    listed = isinstance(value, (list, tuple)) or (isinstance(value, str) and value.strip().startswith("["))
+    return ", ".join(dict.fromkeys(visible(item) for item in parse_list(value) if not is_blank(item))) if listed else visible(value)
 
 
 def normalize_row(raw: dict[str, Any], mapping: ColumnMapping | None = None) -> RowResult:
@@ -67,14 +89,14 @@ def normalize_row(raw: dict[str, Any], mapping: ColumnMapping | None = None) -> 
     value = values.get
     result.missing = [name for name in REQUIRED_FIELDS if is_blank(value(name))]
 
-    txid = "" if value("txid") is None else str(value("txid")).strip()
+    txid = "" if is_blank(value("txid")) else clean_txid(value("txid"))
     if not txid:
         errors.append("missing_txid")
 
     stamp = value("timestamp")
     if mapping.time_part and not is_blank(stamp) and not is_blank(raw.get(mapping.time_part)):
         stamp = f"{str(stamp).strip()} {str(raw[mapping.time_part]).strip()}"
-    when = parse_timestamp(stamp)
+    when = parse_timestamp(stamp, mapping.month_first)
     if when is None:
         errors.append("missing_timestamp" if is_blank(stamp) else "invalid_timestamp")
     result.when = when
@@ -85,13 +107,15 @@ def normalize_row(raw: dict[str, Any], mapping: ColumnMapping | None = None) -> 
     except (TypeError, ValueError):
         input_addresses, input_embedded, output_addresses, output_embedded = [], None, [], None
         errors.append("invalid_amounts")
-    if not input_addresses and not output_addresses:
+    if not any(input_addresses) and not any(output_addresses):
         if "invalid_amounts" not in errors:
             errors.append("no_addresses")
-    elif not output_addresses:
+    elif not any(output_addresses):
         warnings.append("no_output_addresses")
-    elif not input_addresses:
+    elif not any(input_addresses):
         warnings.append("no_input_addresses")  # coinbase transactions have no input address
+    elif not all(input_addresses) or not all(output_addresses):
+        warnings.append("unnamed_wallets")
 
     input_amounts: list[float] = []
     output_amounts: list[float] = []
@@ -99,15 +123,15 @@ def normalize_row(raw: dict[str, Any], mapping: ColumnMapping | None = None) -> 
     try:
         raw_inputs, raw_outputs, raw_fee = value("input_amounts"), value("output_amounts"), value("fee")
         if is_blank(raw_inputs) and input_embedded is not None:
-            input_amounts = _amounts(input_embedded, False)
+            input_amounts = _amounts(input_embedded, False, warnings)
             result.missing = [name for name in result.missing if name != "input_amounts"]
         else:
-            input_amounts = _amounts(parse_list(raw_inputs), "input_amounts" in mapping.satoshi)
+            input_amounts = _amounts([] if is_blank(raw_inputs) else parse_list(raw_inputs), "input_amounts" in mapping.satoshi, warnings)
         if is_blank(raw_outputs) and output_embedded is not None:
-            output_amounts = _amounts(output_embedded, False)
+            output_amounts = _amounts(output_embedded, False, warnings)
             result.missing = [name for name in result.missing if name != "output_amounts"]
         else:
-            output_amounts = _amounts(parse_list(raw_outputs), "output_amounts" in mapping.satoshi)
+            output_amounts = _amounts([] if is_blank(raw_outputs) else parse_list(raw_outputs), "output_amounts" in mapping.satoshi, warnings)
         if not is_blank(raw_fee):
             fee = parse_amount(raw_fee) * (SATOSHI if "fee" in mapping.satoshi else 1.0)
     except (TypeError, ValueError):
@@ -122,8 +146,8 @@ def normalize_row(raw: dict[str, Any], mapping: ColumnMapping | None = None) -> 
     result.max_amount = max(declared, default=0.0)
     result.integral_amounts = bool(declared) and not mapping.satoshi and all(float(amount).is_integer() for amount in declared)
 
-    input_amounts = _align(input_addresses, input_amounts, "input", warnings)
-    output_amounts = _align(output_addresses, output_amounts, "output", warnings)
+    input_addresses, input_amounts = _align(input_addresses, input_amounts, "input", warnings)
+    output_addresses, output_amounts = _align(output_addresses, output_amounts, "output", warnings)
     input_total, output_total = sum(input_amounts), sum(output_amounts)
     # Reconstruct a missing side from the other side and the fee, so value still balances.
     if input_addresses and input_total == 0 and output_total > 0:
@@ -136,6 +160,9 @@ def normalize_row(raw: dict[str, Any], mapping: ColumnMapping | None = None) -> 
         warnings.append("outputs_exceed_inputs")
     if not fee:  # absent or zero: the fee is whatever the inputs do not pass on
         fee = max(input_total - output_total, 0.0) if input_addresses else 0.0
+    # Only now, because the value that went to or came from a wallet without a name still counts for the fee.
+    input_addresses, input_amounts = _named(input_addresses, input_amounts)
+    output_addresses, output_amounts = _named(output_addresses, output_amounts)
 
     record: dict[str, Any] = {"timestamp": format_timestamp(when)}
     for side in ("src", "dst"):
@@ -157,10 +184,10 @@ def normalize_row(raw: dict[str, Any], mapping: ColumnMapping | None = None) -> 
         "input_addresses": input_addresses, "output_addresses": output_addresses,
         "input_amounts": [round(amount, 8) for amount in input_amounts], "output_amounts": [round(amount, 8) for amount in output_amounts],
         "fee": round(fee, 8),
-        "script_type": "" if value("script_type") is None else str(value("script_type")).strip(),
-        "geo_country": "" if value("geo_country") is None else str(value("geo_country")).strip().upper(),
+        "script_type": _script_type(value("script_type")),
+        "geo_country": _country(value("geo_country")),
         "asn": 0,
-        "behavior_type": "" if value("behavior_type") is None else str(value("behavior_type")).strip(),
+        "behavior_type": "" if is_blank(value("behavior_type")) else visible(value("behavior_type")),
     }
     try:
         record["asn"] = max(parse_int(value("asn")), 0)

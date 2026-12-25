@@ -104,6 +104,7 @@ FEATURE_LABELS = {
     "input_prior_transactions": "Prior activity of inputs",
     "nonstandard_port": "Non-standard port",
     "ip_wallet_count": "Wallets on the relaying IP",
+    "ip_owner_count": "Unrelated owners on the relaying IP",
     "relay_count": "Times observed on the network",
     "propagation_seconds": "Propagation spread (s)",
     "origin_confidence": "Origin confidence",
@@ -118,14 +119,17 @@ WALLET_MODEL_FEATURES = [
 ]
 ENTITY_MODEL_FEATURES = [
     "address_count", "spend_count", "receive_count", "received_value", "sent_value", "largest_transfer", "flow_through_ratio",
-    "holding_hours", "quick_forward_ratio", "counterparty_entities", "relay_ips", "relay_asns", "relay_countries",
-    "nonstandard_port_share", "fee_rate", "peak_fee_rate", "lifetime_hours", "spends_per_day", "single_use_share",
+    "holding_hours", "quick_forward_ratio", "counterparty_entities", "fee_rate", "peak_fee_rate", "lifetime_hours", "spends_per_day", "single_use_share",
     "widest_cospend", "widest_payout",
 ]
 TRANSACTION_MODEL_FEATURES = [
     "input_count", "output_count", "total_input", "fee_rate", "max_output_share", "equal_output_count", "fresh_output_ratio",
-    "round_output_ratio", "input_age_hours", "input_prior_transactions", "nonstandard_port", "ip_wallet_count",
+    "round_output_ratio", "input_age_hours", "input_prior_transactions",
 ]
+# What the extreme-value test looks at: the amount of a single act. Totals are left out because a business with a thousand
+# customers has a large turnover from being busy, and counts because combining many coins or paying many people is housekeeping.
+ENTITY_MAGNITUDES = ["largest_transfer"]
+TRANSACTION_MAGNITUDES = ["total_input", "fee"]
 
 
 def _is_round(amount: float) -> bool:
@@ -189,7 +193,7 @@ def build_wallet_features(flows: FlowIndex, network: NetworkCorrelation, entity_
         if address in flows.spent:
             for index in flows.received.get(address, ()):
                 receipt = flows.txs[index]
-                spend = flows.next_spend(address, receipt.ts)
+                spend = flows.next_spend(address, receipt)
                 if spend is not None:
                     holding.append(spend.ts - receipt.ts)
         footprint = network.wallets.get(address)
@@ -359,8 +363,12 @@ def build_entity_features(flows: FlowIndex, network: NetworkCorrelation, entity_
 
 
 # ── transaction level ───────────────────────────────────────────────────────
-def build_transaction_features(flows: FlowIndex, network: NetworkCorrelation) -> pd.DataFrame:
-    """One row per transaction describing its shape, the funds it spends and how it was relayed."""
+def build_transaction_features(flows: FlowIndex, network: NetworkCorrelation, owner_of: dict[str, str] | None = None) -> pd.DataFrame:
+    """One row per transaction describing its shape, the funds it spends and how it was relayed.
+
+    ``owner_of`` (address -> operator) lets an IP shared by many people be told from one owner with many addresses.
+    """
+    owners = {ip: {owner_of.get(address, address) for address in addresses} if owner_of else addresses for ip, addresses in network.ip_wallets.items()}
     last_received: dict[str, float] = {}
     prior_activity: Counter = Counter()
     origins = network.origins
@@ -386,7 +394,7 @@ def build_transaction_features(flows: FlowIndex, network: NetworkCorrelation) ->
             "input_age_hours": round(min(ages) / 3600, 4) if ages else 0.0,
             "input_prior_transactions": int(sum(prior_activity[address] for address in tx.input_addresses)),
             "nonstandard_port": int(tx.nonstandard_port),
-            "ip_wallet_count": len(network.ip_wallets.get(tx.src_ip, ())),
+            "ip_wallet_count": len(network.ip_wallets.get(tx.src_ip, ())), "ip_owner_count": len(owners.get(tx.src_ip, ())),
             "relay_count": tx.relay_count,
             "propagation_seconds": round(tx.propagation_seconds, 3),
             "origin_confidence": round(origin.confidence, 3) if origin else 0.0,
@@ -415,7 +423,8 @@ def log_transform(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 __all__ = [
-    "FEATURE_LABELS", "WALLET_MODEL_FEATURES", "ENTITY_MODEL_FEATURES", "TRANSACTION_MODEL_FEATURES", "build_wallet_features",
+    "FEATURE_LABELS", "WALLET_MODEL_FEATURES", "ENTITY_MODEL_FEATURES", "TRANSACTION_MODEL_FEATURES", "ENTITY_MAGNITUDES", "TRANSACTION_MAGNITUDES",
+    "build_wallet_features",
     "build_entity_features", "build_transaction_features", "build_wallet_feature_frame", "log_transform", "service_score",
     "SERVICE_START", "SERVICE_FULL",
 ]

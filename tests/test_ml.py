@@ -1,17 +1,22 @@
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
 import pytest
+from scipy.sparse.csgraph import connected_components
 
 from backend.correlation.flows import build_flow_index
 from backend.correlation.network import build_network_correlation
-from backend.ml.anomaly import DETECTORS, AnomalyEnsemble
+from backend.ml.anomaly import DETECTORS, AnomalyEnsemble, ExtremeValueTest
 from backend.ml.entities import (LINK_CHANGE_ELIMINATION, LINK_CHANGE_ONLY_NEW, LINK_CHANGE_SCRIPT, LINK_STRUCTURE, change_output, cluster_entities,
-                                 common_input_ownership, deepwalk_embeddings, detect_communities, entity_graph, link_actors)
-from backend.ml.patterns import chain_speed_factor, detect_coinjoins, detect_layering, detect_peeling_chains, detect_rapid_passthrough
+                                 common_input_ownership, deepwalk_embeddings, detect_communities, embed_entities, entity_graph, likely_same_owner, link_actors,
+                                 script_types_identify_wallets)
+from backend.ml.patterns import (chain_speed_factor, detect_all, detect_coinjoins, detect_layering, detect_peeling_chains, detect_rapid_passthrough,
+                                 discount_collections)
 from backend.ml.propagation import propagate_exposure, propagate_network_association, propagate_proceeds, propagate_risk
-from backend.ml.scoring import ANOMALY_ALONE, WALLET_WEIGHTS, confidence, fuse, group_inherit, level_for
+from backend.ml.scoring import (ANOMALY_ALONE, ANOMALY_EXTREME, WALLET_WEIGHTS, anomaly_weight_alone, confidence, extreme_reason, fuse, group_inherit, level_for,
+                                points_as_shown, rarity_text, score_text, shown_points, transaction_taint_reason, transaction_text)
 
 START = datetime(2024, 1, 1, tzinfo=timezone.utc)
 # Syntactically valid-looking addresses of two script types (prefix decides the type).
@@ -61,14 +66,18 @@ def test_peeling_chain_is_detected_with_roles():
     assert chain.roles["hop_8"] == "chain_exit" and chain.owner_groups == [[f"hop_{index}" for index in range(8)]]
 
 
-def test_short_payment_sequences_are_not_peeling_chains():
-    assert detect_peeling_chains(build_flow_index(peeling_chain(hops=3)), set()) == []
+def test_a_short_chain_must_move_fast_to_count():
+    assert detect_peeling_chains(build_flow_index(peeling_chain(hops=2, gap=5)), set()) == []
+    quick = detect_peeling_chains(build_flow_index(peeling_chain(hops=3, gap=20)), set())
+    assert len(quick) == 1 and quick[0].strength < 0.5                                              # found, but weak evidence
+    assert detect_peeling_chains(build_flow_index(peeling_chain(hops=3, gap=60 * 24)), set()) == []   # three bills paid on three days
 
 
 def test_a_slow_chain_is_weaker_than_a_fast_one():
     fast = detect_peeling_chains(build_flow_index(peeling_chain(hops=6, gap=20)), set())[0]
-    slow = detect_peeling_chains(build_flow_index(peeling_chain(hops=6, gap=60 * 40)), set())[0]  # a payment every 40 hours
-    assert slow.strength < 0.5 * fast.strength
+    slow = detect_peeling_chains(build_flow_index(peeling_chain(hops=6, gap=60 * 10)), set())[0]  # a payment every ten hours
+    assert slow.strength < 0.7 * fast.strength
+    assert detect_peeling_chains(build_flow_index(peeling_chain(hops=6, gap=60 * 40)), set()) == []  # the pace of ordinary spending
     assert chain_speed_factor(30) == 1.0 and chain_speed_factor(72 * 60) == pytest.approx(0.3)
 
 
@@ -88,6 +97,22 @@ def test_batch_payouts_are_not_coinjoins():
     outputs = [(f"customer_{i}", 0.01 * (i + 1)) for i in range(8)]
     flows = build_flow_index([tx("batch", 0, [("hot", 5.0)], outputs + [("hot", 4.6)])])
     assert detect_coinjoins(flows) == []
+    # Many round withdrawals repeat, but the other payouts are far too many to be the participants' change.
+    outputs = [(f"round_{i}", 0.1) for i in range(8)] + [(f"other_{i}", 0.05 + 0.01 * i) for i in range(16)]
+    flows = build_flow_index([tx("payout", 0, [(f"coin_{i}", 0.4) for i in range(8)], outputs)])
+    assert detect_coinjoins(flows) == []
+
+
+def test_small_coinjoins_must_be_proven_by_their_amounts():
+    assert len(detect_coinjoins(build_flow_index([coinjoin(participants=3)]))) == 1  # everyone takes back exactly their surplus
+    one_payer = tx("three_gifts", 0, [("a", 0.2), ("b", 0.1), ("c", 0.08)], [("x", 0.1), ("y", 0.1), ("z", 0.1), ("change", 0.0798)])
+    assert detect_coinjoins(build_flow_index([one_payer])) == []
+
+
+def test_a_payroll_is_not_a_coinjoin():
+    coins = [0.08, 0.11, 0.09, 0.13, 0.12, 0.07, 0.1]  # seven receipts collected to pay five equal salaries, one change output
+    salaries = tx("payroll", 0, [(f"receipt_{i}", value) for i, value in enumerate(coins)], [(f"employee_{i}", 0.12) for i in range(5)] + [("change", 0.0998)])
+    assert detect_coinjoins(build_flow_index([salaries])) == []
 
 
 def layering_records():
@@ -136,6 +161,22 @@ def test_rapid_pass_through_needs_a_quick_near_total_forward():
     found = detect_rapid_passthrough(build_flow_index(records), set())
     assert [pattern.roles for pattern in found] == [{"mule": "pass_through", "exchange_deposit": "pass_through_recipient", "mule_change": "pass_through_change"}]
     assert found[0].details["forward_txids"] == ["forward"] and found[0].owner_groups == []
+
+
+def test_payment_processing_for_unrelated_customers_counts_half():
+    records = []
+    for i in range(6):  # six invoices, each paid by somebody else and forwarded to one account within minutes
+        records += [tx(f"paid_{i}", 100 * i, [(f"payer_{i}", 1.0)], [(f"invoice_{i}", 0.999)]), tx(f"on_{i}", 100 * i + 5, [(f"invoice_{i}", 0.999)], [("account", 0.998)])]
+    flows = build_flow_index(records)
+    before = {pattern.pattern_id: pattern.strength for pattern in detect_all(flows)}
+    found = detect_all(flows)
+    assert discount_collections(found, flows, {f"payer_{i}": f"operator_{i}" for i in range(6)}) == 6
+    assert all(pattern.strength == pytest.approx(before[pattern.pattern_id] / 2) for pattern in found)
+    assert found[0].details["collector"] == "account" and "payment processing, or a collection point" in found[0].summary
+    # One operator paying six forwarding wallets from six addresses is running mules, not buying from a shop.
+    found = detect_all(flows)
+    assert discount_collections(found, flows, {f"payer_{i}": "operator" for i in range(6)}) == 0
+    assert all(pattern.strength == before[pattern.pattern_id] for pattern in found)
 
 
 def test_a_sweep_of_two_deposits_is_not_a_pass_through():
@@ -254,6 +295,37 @@ def test_actors_need_a_shared_ip_and_a_direct_payment():
     assert crowded.skipped_ips == ["5.5.5.5"] and crowded.actor_of[clustering.entity_of["a"]] != crowded.actor_of[clustering.entity_of["b"]]
 
 
+def test_an_owner_keeps_its_number_while_the_capture_grows():
+    """What a case file calls A3 must still be A3 after the next hour of traffic, however large the newcomers are."""
+    def numbers(records):
+        flows = build_flow_index(records)
+        entity_of = cluster_entities(flows, set()).entity_of
+        actor_of = link_actors(flows, build_network_correlation(flows).origins, entity_of).actor_of
+        return {address: (entity, actor_of[entity]) for address, entity in entity_of.items()}
+
+    early = [tx("one", 0, [("a", 1.0)], [("shop", 0.99)], src_ip="5.5.5.1"), tx("two", 10, [("b", 1.0)], [("shop2", 0.99)], src_ip="5.5.5.2")]
+    late = [tx("sweep", 20, [(f"big_{index}", 1.0) for index in range(20)], [("shop3", 19.9)], src_ip="5.5.5.3")]
+    before, after = numbers(early), numbers(early + late)
+    assert before == {"a": ("E1", "A1"), "shop": ("E2", "A2"), "b": ("E3", "A3"), "shop2": ("E4", "A4")}
+    assert {address: after[address] for address in before} == before
+    assert after["big_7"] == ("E5", "A5")
+    # Two owners that turn out to be one go on under the older number.
+    merged = numbers(early + [tx("together", 30, [("a", 0.1), ("b", 0.1)], [("shop4", 0.19)], src_ip="5.5.5.1")])
+    assert merged["b"] == merged["a"] == before["a"] and merged["shop2"] == before["shop2"]
+
+
+def test_a_structure_keeps_its_name_while_the_capture_grows():
+    chain = peeling_chain(hops=8)
+    mules = [tx("pay_two", 5000, [("boss", 2.0)], [("mule_a", 1.0), ("mule_b", 0.999)]),
+             tx("on_a", 5008, [("mule_a", 1.0)], [("desk_a", 0.999)]), tx("on_b", 5009, [("mule_b", 0.999)], [("desk_b", 0.998)])]
+    names = lambda records: {pattern.pattern_id: set(pattern.wallets) for pattern in detect_all(build_flow_index(records))}
+    early, grown = names(mules), names(chain + mules)
+    assert sorted(early) == ["passthrough-1", "passthrough-1.2"]                      # one payment, two mules
+    later = [tx("pay_three", 9000, [("boss2", 1.0)], [("mule_c", 0.999)]), tx("on_c", 9005, [("mule_c", 0.999)], [("desk_c", 0.998)])]
+    whole = names(chain + mules + later)
+    assert {name: whole[name] for name in grown} == grown and len(whole) == len(grown) + 1
+
+
 def test_actor_groups_grow_as_an_ip_pool_is_discovered():
     records = [
         tx("t1", 0, [("a", 3.0)], [("b", 2.99)], src_ip="5.5.5.1"),
@@ -324,10 +396,102 @@ def test_embeddings_and_communities_separate_disconnected_groups():
     entities, adjacency = entity_graph(flows, clustering)
     embedding = deepwalk_embeddings(adjacency, dimensions=8)
     assert embedding.shape == (len(entities), 8) and np.isfinite(embedding).all()
-    communities = detect_communities(flows, clustering).community_of
+    communities = detect_communities(flows, clustering)
     group_a = {communities[clustering.entity_of[f"a{i}"]] for i in range(6)}
     group_b = {communities[clustering.entity_of[f"b{i}"]] for i in range(6)}
     assert group_a.isdisjoint(group_b - {-1}) or -1 in group_a
+
+
+def test_a_service_does_not_join_unrelated_groups_into_one_community():
+    records, groups = [], 8
+    for group in range(groups):  # groups that only deal among themselves, except that everybody also pays the exchange
+        for i in range(24):
+            who, other = f"g{group}w{i % 8}", f"g{group}w{(i * 5 + 3) % 8}"
+            records.append(tx(f"in{group}_{i}", 100 * group + 2 * i, [(who, 1.0)], [(other, 0.9), (f"g{group}new{i}", 0.09)]))
+            records.append(tx(f"ex{group}_{i}", 100 * group + 2 * i + 1, [(f"g{group}w{(i + 1) % 8}", 1.0)], [("exchange", 0.9)]))
+    flows = build_flow_index(records)
+    clustering = common_input_ownership(flows, set())
+    exchange = clustering.entity_of["exchange"]
+    _, everything = entity_graph(flows, clustering)
+    entities, without = entity_graph(flows, clustering, exclude={exchange})
+    assert connected_components(everything, directed=False)[0] == 1
+    assert connected_components(without, directed=False)[0] == groups + 1      # the exchange keeps its row, on its own
+    communities = detect_communities(flows, clustering, service={exchange: 1.0})
+    assert communities[exchange] == -1 and set(communities) == set(entities)
+    home = [{communities[clustering.entity_of[f"g{group}w{i}"]] for i in range(8)} - {-1} for group in range(groups)]
+    assert sum(len(found) for found in home) == len(set().union(*home)) >= 4  # no community holds wallets of two groups
+
+
+def test_wallets_spent_together_at_random_are_not_merged_into_one_owner():
+    rng = np.random.default_rng(5)
+    pool = [f"w{i}" for i in range(120)]
+    records = []
+    for index in range(600):  # payments between random wallets: whoever is spent together is together by chance
+        names = rng.choice(120, 5, replace=False)
+        records.append(tx(f"t{index}", index, [(pool[names[0]], 0.5), (pool[names[1]], 0.5)], [(pool[names[2]], 0.6), (pool[names[3]], 0.399)]))
+    flows = build_flow_index(records)
+    assert common_input_ownership(flows, set()).size("w0") > 100     # the textbook heuristic merges nearly everybody
+    clustering = cluster_entities(flows, set())
+    assert max(len(members) for members in clustering.members.values()) < 20
+    assert clustering.collapsed and clustering.collapsed[0]["addresses"] > 100 and clustering.collapsed[0]["self_paying"] > 0.5
+
+
+def test_a_real_owner_with_many_co_spends_stays_one_owner():
+    records = [tx(f"in{i}", i, [(f"customer{i}", 1.0)], [(f"till{i}", 0.99)]) for i in range(40)]
+    records += [tx(f"sweep{i}", 100 + i, [(f"till{4 * i + k}", 0.99) for k in range(4)] + ([("hub", 0.5)]), [(f"supplier{i}", 4.4)]) for i in range(10)]
+    clustering = cluster_entities(build_flow_index(records), set())
+    assert clustering.size("hub") == 41 and clustering.collapsed == []
+
+
+def test_address_types_are_ignored_when_they_do_not_identify_wallets():
+    def capture(change_like_input: bool):
+        records = []
+        for i in range(30):  # the payer's change is spent again with the payer's other coin, which proves whose it is
+            change = f"{'bc1q' if change_like_input or i % 2 else '3'}change{i}"
+            records.append(tx(f"pay{i}", 10 * i, [(f"bc1qpayer{i}", 1.0)], [(f"3shop{i}", 0.4), (change, 0.599)]))
+            records.append(tx(f"next{i}", 10 * i + 5, [(change, 0.599), (f"bc1qpayer{i}", 0.3)], [(f"3shop2{i}", 0.8)]))
+        return build_flow_index(records)
+    assert script_types_identify_wallets(capture(True), set()) and not script_types_identify_wallets(capture(False), set())
+
+
+def test_fragments_of_one_wallet_are_suggested_but_not_merged():
+    records = []
+    for i in range(8):  # two addresses of one person pay the same shops and never spend together
+        for k, name in enumerate(("mine_a", "mine_b")):
+            records.append(tx(f"{name}{i}", 20 * i + k, [(name, 1.0)], [(f"shop{i}", 0.4), (name, 0.599)], src_ip="5.5.5.5"))
+        records.append(tx(f"other{i}", 20 * i + 9, [(f"stranger{i}", 1.0)], [(f"elsewhere{i}", 0.4), (f"stranger{i}", 0.599)], src_ip=f"6.6.6.{i + 1}"))
+    flows = build_flow_index(records)
+    network, clustering = build_network_correlation(flows), cluster_entities(flows, set())
+    embedding = embed_entities(flows, clustering)
+    actors = link_actors(flows, network.origins, clustering.entity_of)
+    a, b = clustering.entity_of["mine_a"], clustering.entity_of["mine_b"]
+    pairs = likely_same_owner(flows, network.origins, clustering.entity_of, actors.actor_of, embedding)
+    assert a != b and [{pair["a"], pair["b"]} for pair in pairs] == [{a, b}]
+    assert pairs[0]["ip"] == "5.5.5.5" and pairs[0]["similarity"] >= 0.95 and pairs[0]["on_ip"] == 2
+
+
+# ── reasons for transactions ────────────────────────────────────────────────
+def test_each_transaction_of_a_structure_is_told_what_it_does_there():
+    flows = build_flow_index(peeling_chain(hops=6) + layering_records())
+    by_type = {pattern.type: pattern for pattern in detect_all(flows)}
+    chain, layering = asdict(by_type["peeling_chain"]), asdict(by_type["layering"])
+    texts = [transaction_text(chain, flows.txs[flows.by_txid[txid]]) for txid in chain["txids"]]
+    assert [text.split(":")[0] for text in texts] == [f"Hop {hop} of 6 in a peeling chain" for hop in range(1, 7)]
+    assert all("BTC peeled off" in text and "BTC passed on" in text for text in texts) and len(set(texts)) == 6
+    texts = [transaction_text(layering, flows.txs[flows.by_txid[txid]]) for txid in layering["txids"]]
+    assert texts[0].startswith("Splits ") and "across 4 fresh addresses" in texts[0]
+    assert sum(text.startswith("Brings one layering branch") for text in texts) == layering["details"]["converged_branches"] == 4
+    assert sum(text.startswith("Passes one layering branch") for text in texts) == 4 and texts[-1].endswith("after 4 layering branches came back together")
+
+
+def test_a_transaction_names_where_its_tainted_money_comes_from():
+    seed = {"kind": "seed", "seed": "seedwallet"}
+    label, detail = transaction_taint_reason(seed, "seedwallet", 1, 1, 0.98)
+    assert label == "Spends the money of seed wallet seedwallet" and detail.endswith("As evidence it counts 98%.")
+    label, detail = transaction_taint_reason({"kind": "downstream", "seed": "seedwallet", "share": 0.5, "hops": 2}, "payer", 1, 3, 0.4)
+    assert label == "Spends money that leads back to seed seedwallet" and "50% of what its input payer received comes from there, 2 hops away. 1 of its 3 inputs carries taint." in detail
+    assert "No seed was needed" in transaction_taint_reason({"kind": "structure"}, "hop", 1, 1, 0.4)[1]
+    assert transaction_taint_reason(None, "x", 0, 1, 0.1)[0] == "Spends tainted money"
 
 
 # ── anomaly ensemble ────────────────────────────────────────────────────────
@@ -341,8 +505,30 @@ def test_anomaly_ensemble_ranks_an_injected_outlier_first_and_explains_it():
     assert scores.loc[len(frame) - 1, "agreement"] == 1.0
     assert set(f"{name} percentile" for name in DETECTORS) <= set(scores.columns)
     attributions = model.attributions(frame.iloc[[-1]])[0]
-    assert attributions[0]["feature"] == "count" and attributions[0]["percentile"] == 1.0
+    assert attributions[0]["feature"] == "count" and attributions[0]["side"] == "high" and attributions[0]["share"] == pytest.approx(1 / 401, abs=1e-4)
     assert pytest.approx(sum(item["contribution"] for item in attributions), abs=0.01) == 1.0
+
+
+def test_rarity_is_measured_on_the_side_the_value_lies_and_ties_count():
+    frame = pd.DataFrame({"flag": [0.0] * 90 + [1.0] * 10, "size": np.arange(100, dtype=float)})
+    model = AnomalyEnsemble().fit(frame)
+    assert model.rarity("flag", 1.0) == ("high", pytest.approx(0.10))   # every tenth row has it: top 10 %, not top 0.1 %
+    assert model.rarity("size", 0.0) == ("low", pytest.approx(0.01))
+    assert rarity_text({"side": "high", "share": 0.1}) == "top 10.0%" and rarity_text({"side": "low", "share": 0.01}) == "lowest 1.0%"
+    assert rarity_text({"side": "high", "share": 0.6}) == "common on its own"
+
+
+def test_a_lone_extreme_value_is_found_but_a_crowd_of_large_values_is_not():
+    rng = np.random.default_rng(1)
+    ordinary = rng.lognormal(-1, 1.2, 5000)
+    test = ExtremeValueTest(["amount"])
+    assert (test.score(pd.DataFrame({"amount": ordinary}))["extreme"] > 0.5).sum() <= 2      # the tail of ordinary traffic is not extreme
+    alone = test.score(pd.DataFrame({"amount": np.append(ordinary, 2000.0)})).iloc[-1]
+    assert alone["extreme"] == 1.0 and alone["extreme_feature"] == "amount" and alone["extreme_peers"] == 0
+    crowd = test.score(pd.DataFrame({"amount": np.append(ordinary, rng.uniform(1500, 2500, 120))}))
+    assert crowd["extreme"].iloc[-120:].max() == 0.0                                         # 120 like it: a habit of this dataset
+    label, detail = extreme_reason({"feature": "total_input", "value": 2000.0, "typical": 0.4, "peers": 0}, "transaction")
+    assert label == "Extreme value: moves 2,000 BTC, 5,000 times the typical transaction" and detail.startswith("No other transaction")
 
 
 # ── risk propagation ────────────────────────────────────────────────────────
@@ -358,7 +544,8 @@ def test_haircut_taint_is_value_weighted_time_respecting_and_traceable():
     assert result.wallets["mixer"].score == pytest.approx(0.45, abs=1e-6)  # half its value is tainted, 0.9 decay
     assert result.wallets["hop"].score == pytest.approx(0.9)
     assert result.wallets["cashout"].score == pytest.approx(0.81)
-    assert result.wallets["cashout"].hops == 2
+    assert result.wallets["cashout"].hops == 2 and result.wallets["cashout"].to_dict()["share"] == 1.0   # all of it leads back, however weak the evidence
+    assert result.wallets["mixer"].to_dict()["share"] == 0.5
     assert [step["wallet_id"] for step in result.path("cashout")] == ["cashout", "hop", "seed"]
     assert "early" not in result.transactions
 
@@ -381,6 +568,21 @@ def test_taint_does_not_decay_inside_one_entity_and_is_discounted_through_servic
     assert owned.wallets["recipient_6"].score == pytest.approx(0.81)     # and one more to a different party
     through_service = propagate_risk(flows, ["funder"], service={"hop_1": 1.0})
     assert "hop_2" not in through_service.wallets                        # a service's payouts are not traced as the criminal's money
+
+
+def test_an_operation_that_pays_an_outsider_taints_them_less_than_its_own_wallets():
+    records = [
+        tx("peel", 0, [("chain", 10.0)], [("seller", 0.5), ("remainder", 9.4999)]),
+        tx("deposit", 5, [("remainder", 9.4999)], [("exchange_deposit", 0.4), ("rest", 9.0998)]),
+        tx("spend", 60, [("seller", 0.5)], [("landlord", 0.4999)]),
+    ]
+    flows = build_flow_index(records)
+    result = propagate_risk(flows, ["chain"], launderers={"chain", "remainder"}, spent_decay=0.6, payments={("peel", "seller")})
+    assert result.wallets["remainder"].score == pytest.approx(0.9)                    # still being laundered
+    assert result.wallets["seller"].score == pytest.approx(0.6)                       # paid, not taking part
+    assert result.wallets["landlord"].score == pytest.approx(0.36)                    # and so on, with every honest hand
+    assert result.wallets["exchange_deposit"].score == pytest.approx(0.81)            # cashed out: not a payment to somebody else
+    assert {result.wallets[name].to_dict()["share"] for name in ("remainder", "seller", "landlord", "exchange_deposit")} == {1.0}
 
 
 def test_proceeds_of_a_structure_are_followed_without_any_seed():
@@ -423,9 +625,32 @@ def test_network_association_marks_wallets_on_dirty_infrastructure_only():
     assert result.signal["bystander_3"] < 0.1                                    # a shared exit stays clean
     assert result.ip_dirtiness["6.6.6.6"] > 0.7 > 0.2 > result.ip_dirtiness["9.9.9.9"]
     assert result.signal["flagged_0"] < 1.0                                      # a wallet's own traffic never counts for itself
+    # When the four are known to be one operator, their shared IP tells nothing new about them - only about the stranger on it.
+    one_operator = propagate_network_association(network, direct, operator_of={f"flagged_{index}": "gang" for index in range(4)})
+    assert one_operator.signal["flagged_0"] < 0.3 < one_operator.signal["unflagged"]
+    assert one_operator.evidence["unflagged"]["wallets_on_ip"] == 4 and one_operator.evidence["flagged_0"]["flagged_wallets_on_ip"] == 0
 
 
 # ── fusion ──────────────────────────────────────────────────────────────────
+def test_points_add_up_to_the_score_as_they_are_shown():
+    """Rounding each part on its own can give 96.7 next to a score of 96.5, which looks like a mistake in a case file."""
+    assert shown_points([16.26, 36.75, 35.25, 8.25], 96.51) == [16.3, 36.8, 35.2, 8.2] and score_text(96.25) == "96.3" and score_text(62.5, 0) == "63"
+    generator = np.random.default_rng(4)
+    for _ in range(2000):
+        values = generator.dirichlet(np.ones(4)) * generator.uniform(0, 100)
+        values[generator.integers(0, 4)] = 0.0
+        risk = round(float(values.sum()), 2)
+        for digits in (0, 1):
+            shown = shown_points(values, risk, digits)
+            assert sum(shown) == pytest.approx(float(score_text(risk, digits))) and np.abs(np.array(shown) - values).max() < 10 ** -digits + 1e-9
+            assert all(part == 0 for part, value in zip(shown, values) if value == 0)
+    lead = {"risk_score": 60.0, "contributions": {"anomaly": 0.0, "pattern": 30.05, "taint": 29.95, "network": 0.0},
+            "reasons": [{"category": "pattern", "contribution": 15.03}, {"category": "pattern", "contribution": 15.02}, {"category": "seed", "contribution": 29.95},
+                        {"category": "entity", "contribution": 0.0}]}
+    signals, reasons = points_as_shown(lead)
+    assert sum(signals.values()) == pytest.approx(60.0) and sum(reasons[:2]) == pytest.approx(signals["pattern"]) and reasons[2:] == [signals["taint"], 0.0]
+
+
 def test_fusion_contributions_are_exact_shapley_values():
     signals = np.array([[1.0, 0.0, 0.0, 0.0], [0.8, 0.9, 0.5, 0.2], [0.0, 0.0, 0.0, 0.0]])
     weights = np.array([0.55, 0.7, 0.9, 0.35])
@@ -454,6 +679,13 @@ def test_anomaly_counts_in_full_only_when_corroborated():
     assert (contributions_backed >= 0).all() and contributions_backed[0, 2] == 0 and contributions_backed[0, 3] == 0
 
 
+def test_an_extreme_value_is_medium_on_its_own_unless_a_service_moved_it():
+    alone = anomaly_weight_alone(np.array([0.0, 1.0, 1.0]), np.array([0.0, 0.0, 0.6]))
+    assert alone.tolist() == [ANOMALY_ALONE, ANOMALY_EXTREME, ANOMALY_ALONE]
+    risk, _ = fuse(np.array([[1.0, 0, 0, 0]] * 3), WALLET_WEIGHTS, alone)
+    assert [level_for(score) for score in risk] == ["LOW", "MEDIUM", "LOW"]
+
+
 def test_group_evidence_needs_coverage():
     codes = np.array([0, 0, 0, 0] + [1] * 40)
     values = np.array([0.9, 0.0, 0.0, 0.0] + [0.9] + [0.0] * 39)
@@ -463,10 +695,13 @@ def test_group_evidence_needs_coverage():
     assert group_inherit(np.array([]), np.array([], dtype=int))[0].size == 0
 
 
-def test_confidence_rewards_corroboration():
-    weighted = np.array([[0.5, 0.0, 0.0, 0.0], [0.5, 0.6, 0.7, 0.0]])
-    single, corroborated = confidence(weighted, np.array([1 / 3, 1.0]), np.array([False, False]))
-    assert single < corroborated <= 0.99
-    assert confidence(weighted[:1], np.array([0.0]), np.array([True]))[0] == 1.0
-    own, inherited = confidence(weighted[[1, 1]], np.array([0.0, 0.0]), np.array([False, False]), np.array([False, True]))
-    assert inherited < own
+@pytest.mark.parametrize("kind", ["wallet", "transaction"])
+def test_confidence_is_a_probability_that_grows_with_the_evidence(kind):
+    unusual_only, pattern, pattern_and_money, nothing = confidence(
+        np.array([[1.0, 0.0, 0.0, 0.0], [0.3, 0.8, 0.0, 0.0], [0.3, 0.8, 0.7, 0.2], [0.0, 0.0, 0.0, 0.0]]), kind)
+    assert nothing < 0.05 and unusual_only < 0.1  # rare is not the same as illicit
+    assert unusual_only < 0.5 < pattern < pattern_and_money <= 0.99
+    assert confidence(np.zeros((1, 4)), kind, np.array([True]))[0] == 1.0  # a known illicit seed
+    # No signal may ever speak for innocence: more evidence never lowers the figure.
+    base = np.full((1, 4), 0.4)
+    assert all(confidence(base + 0.3 * np.eye(4)[[signal]], kind)[0] >= confidence(base, kind)[0] for signal in range(4))

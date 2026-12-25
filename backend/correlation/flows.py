@@ -9,7 +9,13 @@ align them, the total is split evenly so every address still has an amount.
 A transaction may have been observed several times while it propagated through
 the peer-to-peer network. All observations are kept in time order; the earliest
 one (the *first-seen relay*) supplies the transaction's own timestamp and
-endpoints.
+endpoints. When it turns out that a later one came from the creator
+(``network.revise_origins``), that one supplies the endpoints instead
+(:meth:`Tx.take_origin`).
+
+Many captures are stamped to the minute, the hour or the block, so that several
+steps of a chain carry the same time. Among equal times the transaction that pays
+an address comes before the one that spends from it (:func:`_funding_first`).
 """
 
 from __future__ import annotations
@@ -19,6 +25,8 @@ from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
+from heapq import heappop, heappush
+from itertools import groupby
 from typing import Any
 
 from backend.ingestion.schema import address_type, parse_timestamp
@@ -32,6 +40,8 @@ def _standard_ports() -> frozenset[int]:
 
 # Ports a Bitcoin node normally listens on (mainnet 8333). Override with BITCOIN_STANDARD_PORTS="8333,18333".
 STANDARD_PORTS = _standard_ports()
+# An address with more payments in and out at one moment than this (in x out) is a service's; its payments have no order to find.
+MAX_TIED_LINKS = 400
 
 
 def service_port(src_port: int, dst_port: int) -> int:
@@ -97,10 +107,18 @@ class Tx:
     total_in: float = 0.0
     total_out: float = 0.0
     observations: list[Observation] = field(default_factory=list)
+    origin_position: int = 0  # which observation the endpoints above were taken from
 
     @property
     def nonstandard_port(self) -> bool:
         return is_nonstandard_port(self.src_port, self.dst_port)
+
+    def take_origin(self, position: int, country: str, asn: int) -> None:
+        """Let a later observation stand for the origin; the time of the transaction stays that of the first one."""
+        sighting = self.observations[position]
+        self.origin_position = position
+        self.src_ip, self.src_port, self.dst_ip, self.dst_port = sighting.src_ip, sighting.src_port, sighting.dst_ip, sighting.dst_port
+        self.country, self.asn = country, asn
 
     @property
     def relay_count(self) -> int:
@@ -114,7 +132,7 @@ class Tx:
 
 @dataclass
 class FlowIndex:
-    """Transactions in time order plus per-address receive/spend lookups."""
+    """Transactions in time order plus per-address receive/spend lookups. All positions are positions in ``txs``."""
 
     txs: list[Tx]
     by_txid: dict[str, int] = field(default_factory=dict)
@@ -122,18 +140,12 @@ class FlowIndex:
     spent: dict[str, list[int]] = field(default_factory=lambda: defaultdict(list))
     first_seen: dict[str, int] = field(default_factory=dict)
 
-    _spent_times: dict[str, list[float]] = field(default_factory=dict)
     _types: dict[str, str] = field(default_factory=dict)
 
-    def next_spend(self, address: str, after_ts: float) -> Tx | None:
-        """The first transaction at or after ``after_ts`` that spends from ``address``."""
-        indices = self.spent.get(address)
-        if not indices:
-            return None
-        times = self._spent_times.get(address)
-        if times is None:
-            times = self._spent_times[address] = [self.txs[index].ts for index in indices]
-        position = bisect_right(times, after_ts - 1e-9)
+    def next_spend(self, address: str, received: Tx) -> Tx | None:
+        """The first transaction after ``received`` that spends from ``address``. A payment that returns its change to an input is not its own next step."""
+        indices = self.spent.get(address, ())
+        position = bisect_right(indices, received.index)
         return self.txs[indices[position]] if position < len(indices) else None
 
     def is_fresh_output(self, address: str, tx: Tx) -> bool:
@@ -174,6 +186,51 @@ def _observations(record: dict[str, Any], first_ts: float) -> list[Observation]:
     return observations
 
 
+def _funding_first(tied: list[tuple[datetime, str, dict[str, Any]]]) -> list[tuple[datetime, str, dict[str, Any]]]:
+    """Order transactions that carry the same time by the money: whoever pays an address comes before whoever spends from it.
+
+    ``tied`` is sorted by transaction id, which decides wherever the money does not (also in a circle of payments).
+    """
+    payers: dict[str, list[int]] = defaultdict(list)
+    spenders: dict[str, list[int]] = defaultdict(list)
+    for position, (_, _, record) in enumerate(tied):
+        for address in dict.fromkeys(record.get("output_addresses", ())):
+            payers[address].append(position)
+        for address in dict.fromkeys(record.get("input_addresses", ())):
+            spenders[address].append(position)
+    later: list[set[int]] = [set() for _ in tied]
+    waiting = [0] * len(tied)
+    for address, spending in spenders.items():
+        paying = payers.get(address)
+        if paying and len(paying) * len(spending) <= MAX_TIED_LINKS:
+            for first in paying:
+                for second in spending:
+                    if first != second and second not in later[first]:
+                        later[first].add(second)
+                        waiting[second] += 1
+    if not any(waiting):
+        return tied
+    ready = [position for position, count in enumerate(waiting) if not count]  # ascending, so already a heap
+    placed = [False] * len(tied)
+    ordered, lowest = [], 0
+    while len(ordered) < len(tied):
+        if ready:
+            position = heappop(ready)
+        else:  # a circle: begin with the first one left
+            while placed[lowest]:
+                lowest += 1
+            position = lowest
+        if placed[position]:
+            continue
+        placed[position] = True
+        ordered.append(tied[position])
+        for following in later[position]:
+            waiting[following] -= 1
+            if not waiting[following] and not placed[following]:
+                heappush(ready, following)
+    return ordered
+
+
 def build_flow_index(records: list[dict[str, Any]]) -> FlowIndex:
     """Sort records chronologically and index every address's receives and spends."""
     parsed = []
@@ -183,6 +240,7 @@ def build_flow_index(records: list[dict[str, Any]]) -> FlowIndex:
             raise ValueError(f"Record {record.get('txid')!r} has no usable timestamp: {record.get('timestamp')!r}")
         parsed.append((when, str(record.get("txid", "")), record))
     parsed.sort(key=lambda item: (item[0], item[1]))
+    parsed = [item for _, tied in groupby(parsed, key=lambda item: item[0]) for item in _funding_first(list(tied))]
     txs: list[Tx] = []
     index = FlowIndex(txs=txs)
     for position, (when, txid, record) in enumerate(parsed):

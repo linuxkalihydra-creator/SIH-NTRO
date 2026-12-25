@@ -7,6 +7,7 @@ reports the mean and the *worst* world for every metric, plus how run time grows
 with dataset size. Nothing is fitted to the ground truth; it is only used to score.
 
     uv run python scripts/benchmark.py                       # 10 worlds x 10,000 transactions
+    uv run python scripts/benchmark.py --jobs 2              # two at a time: sooner done, but the run times mean nothing
     uv run python scripts/benchmark.py --seeds 1 2 3 --records 5000
     uv run python scripts/benchmark.py --scale 10000 25000 50000 100000
 """
@@ -15,9 +16,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import multiprocessing
 import sys
 import time
+from functools import partial
 from pathlib import Path
+from typing import Iterator
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -37,10 +41,12 @@ SUMMARY = (
     ("Wallet leads, investigative: average precision", lambda r: r["wallets"]["investigative"]["average_precision"]),
     ("Precision of the top 100 leads", lambda r: r["wallets"]["investigative"]["precision_at_100"]),
     ("Precision of the top 400 leads", lambda r: r["wallets"]["investigative"]["precision_at_400"]),
+    ("Actors at HIGH or above: precision", lambda r: r["wallets"]["actors"]["high_precision"]),
     ("HIGH or above: precision", lambda r: r["wallets"]["investigative"]["high_precision"]),
     ("HIGH or above: recall", lambda r: r["wallets"]["investigative"]["high_recall"]),
     ("MEDIUM or above: precision", lambda r: r["wallets"]["investigative"]["medium_precision"]),
     ("MEDIUM or above: recall", lambda r: r["wallets"]["investigative"]["medium_recall"]),
+    ("Confidence of flagged leads: average gap to the truth", lambda r: r["wallets"]["confidence"]["calibration_error"]),
     ("Anomaly signal alone: average precision", lambda r: r["wallets"]["anomaly_only"]["average_precision"]),
     ("Pattern signal alone: average precision", lambda r: r["wallets"]["pattern_only"]["average_precision"]),
     ("Taint signal alone: average precision", lambda r: r["wallets"]["taint_only"]["average_precision"]),
@@ -49,12 +55,18 @@ SUMMARY = (
     ("Entity clustering: pair recall", lambda r: r["entities"]["entities"]["pair_recall"]),
     ("Actor grouping: pair precision", lambda r: r["entities"]["actors"]["pair_precision"]),
     ("Actor grouping: pair recall", lambda r: r["entities"]["actors"]["pair_recall"]),
+    ("Suggested same-owner pairs (graph embedding): precision", lambda r: r["entities"]["suggestions"]["precision"]),
+    ("Communities (graph embedding): share of illicit wallets in mostly illicit ones", lambda r: r["entities"]["communities"]["illicit_gathered"]),
+    ("Communities (graph embedding): illicit share of those", lambda r: r["entities"]["communities"]["purity"]),
     ("Origin IP: attributed share", lambda r: r["origin"]["attributed_share"]),
     ("Origin IP: precision of attributions", lambda r: r["origin"]["attributed_precision"]),
     ("Origin IP: plain first-seen accuracy", lambda r: r["origin"]["first_seen_accuracy"]),
-    ("Transaction risk ROC-AUC", lambda r: r["transactions"].get("transaction_auc", float("nan"))),
+    ("Illicit transactions that lead to a finding at HIGH or above", lambda r: r["transactions"]["illicit"]["reached"] / r["transactions"]["illicit"]["transactions"]),
+    ("Ordinary transactions that do", lambda r: r["transactions"]["ordinary"]["reached"] / r["transactions"]["ordinary"]["transactions"]),
     ("Analysis seconds", lambda r: r["seconds"]),
 )
+# For these the worst world is the one with the largest value.
+LOWER_IS_BETTER = {"Confidence of flagged leads: average gap to the truth", "Ordinary transactions that do", "Analysis seconds"}
 
 
 def run_world(records: int, seed: int) -> dict:
@@ -68,20 +80,28 @@ def run_world(records: int, seed: int) -> dict:
     return result
 
 
+def run_worlds(records: int, seeds: list[int], jobs: int) -> Iterator[dict]:
+    if jobs < 2 or len(seeds) < 2:
+        yield from map(partial(run_world, records), seeds)
+        return
+    with multiprocessing.get_context("spawn").Pool(jobs, maxtasksperchild=2) as pool:
+        yield from pool.imap(partial(run_world, records), seeds)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--seeds", type=int, nargs="*", default=list(DEFAULT_SEEDS), help="Random seeds; each generates an independent world.")
     parser.add_argument("--records", type=int, default=10000, help="Transactions per world.")
     parser.add_argument("--scale", type=int, nargs="*", default=[], help="Also time the pipeline at these transaction counts (seed 42).")
+    parser.add_argument("--jobs", type=int, default=1, help="Worlds analysed at the same time; with more than one, ignore the run times.")
     parser.add_argument("--json", help="Write every world's full metrics to this file.")
     args = parser.parse_args()
 
     results = []
-    for seed in args.seeds:
-        result = run_world(args.records, seed)
+    for result in run_worlds(args.records, args.seeds, args.jobs):
         results.append(result)
         wallets = result["wallets"]["investigative"]
-        print(f"seed {seed:5d}: AP {wallets['average_precision']:.3f} | HIGH+ precision {wallets['high_precision']:.3f} recall {wallets['high_recall']:.3f} | "
+        print(f"seed {result['seed']:5d}: AP {wallets['average_precision']:.3f} | HIGH+ precision {wallets['high_precision']:.3f} recall {wallets['high_recall']:.3f} | "
               f"MEDIUM+ precision {wallets['medium_precision']:.3f} recall {wallets['medium_recall']:.3f} | {result['seconds']:.1f}s", flush=True)
 
     if results:
@@ -89,8 +109,9 @@ def main() -> None:
         print("| Metric | Mean | Worst world |\n|---|---|---|")
         for label, getter in SUMMARY:
             values = np.array([getter(result) for result in results], dtype=float)
-            worst = values.max() if label == "Analysis seconds" else values.min()
-            print(f"| {label} | {np.nanmean(values):.3f} | {worst:.3f} |")
+            worst = np.nanmax(values) if label in LOWER_IS_BETTER else np.nanmin(values)
+            digits = 4 if worst < 0.01 else 3
+            print(f"| {label} | {np.nanmean(values):.{digits}f} | {worst:.{digits}f} |")
         print("\n### Pattern detectors (pooled over all worlds)\n")
         print("| Detector | Precision | Recall | Generated transactions |\n|---|---|---|---|")
         for index, row in enumerate(results[0]["patterns"]):

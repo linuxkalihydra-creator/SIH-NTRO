@@ -7,6 +7,7 @@ import { ApiState, EntityLink, RiskBadge } from '../common.jsx';
 import DataTable from '../DataTable.jsx';
 import {
   ActorLinkEvidence,
+  CaseReportLink,
   EvidenceTabs,
   FeatureList,
   GraphSection,
@@ -15,6 +16,7 @@ import {
   KeyValues,
   ReportLink,
   Section,
+  SuggestedOwners,
   Where,
   WhyFlagged,
 } from './parts.jsx';
@@ -36,7 +38,7 @@ function WalletsTab({ wallets, total, onSelect, seedSet }) {
             render: (w) => (
               <span className="id-cell">
                 <EntityLink type="wallet" id={w.wallet_id} level={w.risk_level} onSelect={onSelect} head={12} tail={8} />
-                {seedSet.has(String(w.wallet_id)) && <span className="seed-tag">SEED</span>}
+                {seedSet.has(String(w.wallet_id)) && <span className="seed-tag">seed</span>}
               </span>
             ),
           },
@@ -54,7 +56,7 @@ function WalletsTab({ wallets, total, onSelect, seedSet }) {
   );
 }
 
-function EntitiesTab({ entities, total, onSelect }) {
+function EntitiesTab({ entities, total, suggested, onSelect }) {
   const rows = asArray(entities);
   if (!rows.length) return <p className="muted small">No entities are listed for this actor.</p>;
   return (
@@ -91,6 +93,7 @@ function EntitiesTab({ entities, total, onSelect }) {
       {isNum(total) && total > rows.length && (
         <p className="muted small">The {fmtInt(rows.length)} highest-risk entities of {fmtInt(total)} are listed.</p>
       )}
+      <SuggestedOwners pairs={suggested} onSelect={onSelect} manyEntities={rows.length > 1} />
     </div>
   );
 }
@@ -117,8 +120,8 @@ function InfrastructureTab({ ips, detail, onSelect }) {
         columns={[
           { key: 'ip', label: 'IP', sort: (r) => r.ip, render: (r) => <IpLink ip={r.ip} level={r.risk_level} onSelect={onSelect} /> },
           { key: 'risk', label: 'IP risk', sort: (r) => r.risk_score, render: (r) => <RiskBadge score={r.risk_score} level={r.risk_level} compact /> },
-          { key: 'where', label: 'Country · network', sort: (r) => r.country, render: (r) => <Where country={r.country} asn={r.asn} org={r.as_org} /> },
-          { key: 'count', label: 'Broadcasts', className: 'num', title: 'Spends of this actor first seen from the IP', sort: (r) => r.count, render: (r) => fmtInt(r.count) },
+          { key: 'where', label: 'Country and network', sort: (r) => r.country, render: (r) => <Where country={r.country} asn={r.asn} org={r.as_org} /> },
+          { key: 'count', label: 'Broadcasts', className: 'num', title: 'Spends of this actor that came from the IP', sort: (r) => r.count, render: (r) => fmtInt(r.count) },
           { key: 'users', label: 'Wallets on IP', className: 'num', title: 'All wallets that broadcast from this IP, this actor’s or not', sort: (r) => r.wallets_on_ip, render: (r) => fmtInt(r.wallets_on_ip) },
         ]}
         rows={rows}
@@ -140,20 +143,21 @@ export default function ActorView({ datasetId, id, refresh, onSelect, seedSet, v
       result={detail}
       loadingText="Loading actor…"
       operation="Loading actor"
-      notFoundText={<>Actor <code>{id}</code> does not exist in this analysis. Actor ids change when a dataset is analysed again.</>}
+      notFoundText={<>There is no actor <code>{id}</code> in this analysis. It may have turned out to be part of another one.</>}
     >
       <Header
         kind="Actor"
         id={String(d.actor_id ?? id)}
         score={d.risk_score}
         level={d.risk_level}
+        confidence={d.confidence < 1 ? d.confidence : undefined}
+        rank={d.rank}
         chips={(
           <>
-            {isNum(d.rank) && <span className="chip chip-small chip-muted">rank #{fmtInt(d.rank)}</span>}
             <span className="chip chip-small">{plural(d.wallets, 'wallet')} in {plural(d.entities, 'entity', 'entities')}</span>
             {d.flagged_wallets > 0 && <span className="chip chip-small chip-bad">{fmtInt(d.flagged_wallets)} HIGH or CRITICAL</span>}
-            {d.seed_wallets > 0 && <span className="seed-tag" title="Seed wallets among its addresses">{fmtInt(d.seed_wallets)} SEED</span>}
-            {d.service_score >= 0.5 && <span className="tag tag-service" title="Deals with many unrelated counterparties, as an exchange or merchant does">service-like</span>}
+            {d.seed_wallets > 0 && <span className="seed-tag" title="Known illicit wallets among its addresses">{plural(d.seed_wallets, 'known seed')}</span>}
+            {d.service && <span className="tag tag-service" title="Deals with many unrelated counterparties, as an exchange or merchant does">service</span>}
           </>
         )}
         actions={(
@@ -163,6 +167,7 @@ export default function ActorView({ datasetId, id, refresh, onSelect, seedSet, v
                 Open its riskiest wallet
               </button>
             )}
+            <CaseReportLink datasetId={datasetId} actorId={String(d.actor_id ?? id)} />
             <ReportLink datasetId={datasetId} kind="actor" id={String(d.actor_id ?? id)} />
           </>
         )}
@@ -190,8 +195,8 @@ export default function ActorView({ datasetId, id, refresh, onSelect, seedSet, v
             ['Received from others', isNum(d.received_value) ? fmtBtc(d.received_value) : null, 'Value that came in from outside the actor'],
             ['Sent to others', isNum(d.sent_value) ? fmtBtc(d.sent_value) : null, 'Value that left the actor'],
             ['Behaviour outlier', isNum(d.anomaly_percentile) ? fmtTopPct(d.anomaly_percentile) : null, 'Where the anomaly ensemble places this actor among all actors'],
-            ['Service-likeness', isNum(d.service_score) ? fmtNum(d.service_score, 2) : null, 'Close to 1 when it deals with many unrelated counterparties'],
-            ['IPs / networks / countries', `${fmtInt(d.ips)} / ${fmtInt(d.asns)} / ${fmtInt(d.countries)}`],
+            ['Service-likeness', isNum(d.service_score) ? fmtNum(d.service_score, 2) : null, 'Close to 1 when it deals with many unrelated counterparties. An operator whose wallets sit inside laundering structures is never treated as a service.'],
+            ['Broadcast from', d.ips > 0 ? `${plural(d.ips, 'IP')} in ${plural(d.asns, 'network')}, ${plural(d.countries, 'country', 'countries')}` : null],
           ]}
         />
         {patterns.length > 0 && (
@@ -208,7 +213,7 @@ export default function ActorView({ datasetId, id, refresh, onSelect, seedSet, v
         onChange={(tab) => onViewChange?.({ evidence: tab })}
         tabs={[
           { id: 'wallets', label: 'Wallets', count: d.wallets, render: () => <WalletsTab wallets={d.top_wallets} total={d.wallets} onSelect={onSelect} seedSet={seedSet} /> },
-          { id: 'entities', label: 'Entities', count: d.entities, render: () => <EntitiesTab entities={d.entity_list} total={d.entities} onSelect={onSelect} /> },
+          { id: 'entities', label: 'Entities', count: d.entities, render: () => <EntitiesTab entities={d.entity_list} total={d.entities} suggested={d.suggested} onSelect={onSelect} /> },
           { id: 'infrastructure', label: 'Infrastructure', count: asArray(d.ip_list).length, render: () => <InfrastructureTab ips={d.ip_list} detail={d} onSelect={onSelect} /> },
           { id: 'features', label: 'Features', render: () => <FeatureList features={d.features} labels={d.feature_labels} /> },
         ]}

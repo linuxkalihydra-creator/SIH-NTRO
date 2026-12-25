@@ -56,6 +56,22 @@ def wallet_metrics(investigation: Any, truth: dict[str, Any]) -> dict[str, Any]:
         result[name] = {"roc_auc": round(float(roc_auc_score(strict[evaluated], values)), 4),
                         "average_precision": round(float(average_precision_score(strict[evaluated], values)), 4)}
 
+    # What an investigator goes through is one lead per operation, not one per wallet: the riskiest wallet of every actor without a seed.
+    listed = wallets.assign(right=strict | cashout)[evaluated & ~wallets["actor_id"].isin(set(wallets.loc[~evaluated, "actor_id"])).to_numpy()]
+    top = listed.sort_values("rank").drop_duplicates("actor_id")
+    result["actors"] = {}
+    for name, limit in (("high", HIGH), ("medium", MEDIUM)):
+        chosen = top[top["risk_score"] >= limit]
+        result["actors"][f"{name}_count"], result["actors"][f"{name}_precision"] = len(chosen), round(float(chosen["right"].mean()), 4) if len(chosen) else 0.0
+
+    # Confidence is meant as a probability: among flagged leads, compare what it says with how many are right.
+    said, right = wallets["confidence"].to_numpy(dtype=float)[evaluated], (strict | cashout)[evaluated].astype(float)
+    flagged = risk[evaluated] >= MEDIUM
+    bins = np.clip((said * 10).astype(int), 0, 9)
+    gaps = [abs(said[pick].mean() - right[pick].mean()) * pick.sum() for pick in ((bins == index) & flagged for index in range(10)) if pick.any()]
+    result["confidence"] = {"said": round(float(said[flagged].mean()), 4) if flagged.any() else 0.0, "right": round(float(right[flagged].mean()), 4) if flagged.any() else 0.0,
+                            "calibration_error": round(float(sum(gaps) / max(flagged.sum(), 1)), 4)}
+
     roles = np.array([f"{labels[address]['entity_kind']} / {labels[address]['role']}" for address in addresses])
     by_role = []
     for role, _ in Counter(roles[evaluated & strict]).most_common(16):
@@ -104,6 +120,19 @@ def entity_metrics(investigation: Any, truth: dict[str, Any]) -> dict[str, Any]:
     # An operator and the mules it runs from its own infrastructure are one operation.
     result["actors"] = score(list(actor_groups.values()), lambda address: labels[address].get("group") or labels[address]["entity_id"])
     result["entity_links"] = dict(clustering.link_counts)
+    # Suggested pairs (graph embedding + shared IP): not merged, so they are scored on their own.
+    operator = {entity: labels[members[0]].get("group") or labels[members[0]]["entity_id"] for entity, members in clustering.members.items()}
+    right = sum(operator[pair["a"]] == operator[pair["b"]] for pair in investigation.suggested)
+    result["suggestions"] = {"pairs": len(investigation.suggested), "precision": round(right / len(investigation.suggested), 4) if investigation.suggested else 0.0}
+    # Communities are drawn from the payment graph alone. Do criminals' wallets gather in a few of them?
+    illicit = investigation.wallets.index.map(lambda address: bool(labels[address]["illicit"])).to_numpy()
+    community = investigation.wallets["cluster_id"].to_numpy()
+    sizes, bad = Counter(community[community >= 0]), Counter(community[illicit & (community >= 0)])
+    mostly = [name for name, count in bad.items() if 2 * count >= sizes[name]]
+    gathered = sum(bad[name] for name in mostly)
+    result["communities"] = {"communities": len(sizes), "largest": max(sizes.values(), default=0), "mostly_illicit": len(mostly),
+                             "illicit_gathered": round(gathered / max(int(illicit.sum()), 1), 4),
+                             "purity": round(gathered / max(sum(sizes[name] for name in mostly), 1), 4)}
     operations = {}
     for name in sorted({item["group"] for item in labels.values() if item.get("group")}):
         members = [address for address in investigation.wallets.index if labels[address].get("group") == name]

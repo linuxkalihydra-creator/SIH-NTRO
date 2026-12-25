@@ -17,4 +17,4 @@ uv run python scripts/generate_mock_uploads.py
 uv run python scripts/generate_mock_uploads.py --records 1000 --seed 42
 ```
 
-Files contain the same records in CSV, JSON, and XML formats for dashboard upload testing.
+The generator writes the same records as CSV, JSON and XML for testing uploads. Only the CSV file is part of the repository.

@@ -85,7 +85,7 @@ def get_offline_db_locations() -> dict[str, str]:
     return {
         "geoip": str(configured_country_db_path()),
         "asn": str(configured_asn_db_path()),
-        "note": "Download DB-IP Lite or GeoLite2 .mmdb files once before going offline; without them the dataset's own geo_country/asn fields are used.",
+        "note": "DB-IP Lite ships with the project and needs no download; a newer DB-IP or a GeoLite2 .mmdb in data/geoip/ is preferred when present.",
     }
 
 

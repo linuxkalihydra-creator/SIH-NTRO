@@ -20,7 +20,7 @@
 }
 
 .graph-meta {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-muted);
 }
 
@@ -67,7 +67,7 @@
   border-radius: var(--radius);
   background: var(--surface);
   box-shadow: var(--shadow);
-  font-size: 11.5px;
+  font-size: 12.5px;
   line-height: 1.4;
   pointer-events: none;
 }
@@ -82,7 +82,7 @@
 .graph-tooltip-id {
   display: block;
   word-break: break-all;
-  font-size: 10.5px;
+  font-size: 11.5px;
 }
 
 .graph-legend {
@@ -92,7 +92,7 @@
   margin: 0;
   padding: 0;
   list-style: none;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-muted);
 }
 
@@ -119,7 +119,7 @@
 .lg-tx { width: 12px; height: 9px; border-radius: 2px; }
 .lg-ip { width: 9px; height: 9px; transform: rotate(45deg); background: var(--graph-ip); }
 .lg-seed { border-radius: 50%; border: 3px solid var(--seed-border); }
-.lg-focus { width: 13px; height: 13px; margin: 0 3px; border-radius: 50%; box-shadow: 0 0 0 3px var(--accent-soft); }
+.lg-focus { width: 13px; height: 13px; margin: 0 3px; border-radius: 50%; box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-strong) 30%, transparent); }
 
 .lg-service {
   margin: 0 3px;
@@ -142,11 +142,6 @@
   border: 1.5px dashed var(--text-muted);
 }
 
-.lg-arrow {
-  font-size: 13px;
-  line-height: 1;
-}
-
 .lg-line {
   width: 18px;
   height: 0;
@@ -161,5 +156,5 @@
   border-radius: var(--radius);
   text-align: center;
   color: var(--text-muted);
-  font-size: 13px;
+  font-size: 14px;
 }

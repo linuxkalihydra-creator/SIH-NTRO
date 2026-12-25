@@ -14,4 +14,4 @@ def parse_json(path: str | Path) -> list[dict[str, Any]]:
     Accepts a top-level array, an object wrapping a ``transactions`` list, or JSON
     Lines. Use ``readers.read_json`` to stream large files.
     """
-    return [dict(record) for record in read_json(path)]
+    return [dict(record) for record in read_json(path) if isinstance(record, dict)]

@@ -69,8 +69,6 @@ SUPPORTED_BEHAVIORS = (
 # Transaction labels that belong to an illicit money flow (evaluation only).
 ILLICIT_BEHAVIORS = ("RANSOMWARE", "PEELING_CHAIN", "LAYERING_LIKE", "RAPID_TRANSFER", "HIGH_NETWORK_DIVERSITY")
 
-COUNTRIES = ["US", "CA", "GB", "DE", "NL", "FR", "JP", "AU", "BR", "SG", "IN", "ZA", "SE", "CH", "RU", "UA", "RO", "HK", "KR", "PA"]
-
 START_TIME = datetime(2024, 1, 1, tzinfo=timezone.utc)
 WINDOW_DAYS = 60
 START_BLOCK = 823_000
@@ -87,34 +85,42 @@ BASE58_CHARS = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 SATOSHI = 1e-8
 
 
-def _is_public_network(network: IPv4Network) -> bool:
-    """True for globally routable unicast space that a real GeoIP database can resolve."""
-    return network.is_global and not (network.is_multicast or network.is_reserved or network.is_private or network.is_loopback or network.is_link_local)
+# Where the simulated nodes sit: well-known public networks as (first three octets, country, ASN), as the bundled GeoIP
+# database resolves them, so a capture looks the same with and without that database. Which node does what is random:
+# the capture says nothing about the real operators or customers of these networks.
+RESIDENTIAL = (  # home broadband and mobile providers
+    ("49.36.10", "IN", 55836), ("157.32.10", "IN", 55836), ("117.216.20", "IN", 9829), ("59.90.10", "IN", 9829), ("122.161.50", "IN", 24560),
+    ("223.190.10", "IN", 24560), ("106.51.72", "IN", 24309), ("115.98.20", "IN", 17488), ("1.38.60", "IN", 38266), ("24.5.120", "US", 7922),
+    ("73.223.10", "US", 7922), ("72.229.30", "US", 12271), ("108.28.40", "US", 701), ("99.226.40", "CA", 812), ("142.112.30", "CA", 577),
+    ("86.140.20", "GB", 2856), ("82.35.40", "GB", 5089), ("91.12.50", "DE", 3320), ("109.192.30", "DE", 3209), ("90.60.20", "FR", 3215),
+    ("82.64.30", "FR", 12322), ("77.160.20", "NL", 1136), ("83.32.20", "ES", 3352), ("79.10.20", "IT", 3269), ("83.250.30", "SE", 1257),
+    ("178.82.10", "CH", 6730), ("89.64.30", "PL", 9141), ("86.120.30", "RO", 8708), ("46.211.20", "UA", 15895), ("126.1.40", "JP", 17676),
+    ("118.8.20", "JP", 4713), ("175.192.10", "KR", 4766), ("14.198.20", "HK", 9269), ("116.88.20", "SG", 55430), ("1.145.30", "AU", 1221),
+    ("124.170.20", "AU", 7545), ("177.32.10", "BR", 28573), ("187.10.20", "BR", 27699), ("105.224.10", "ZA", 37457), ("94.200.30", "AE", 15802),
+)
+DATACENTER = (  # cloud hosting, where services run
+    ("116.202.10", "DE", 24940), ("65.108.20", "FI", 24940), ("51.75.30", "FR", 16276), ("167.99.10", "US", 14061), ("104.248.150", "SG", 14061),
+    ("143.110.180", "IN", 14061), ("13.127.40", "IN", 16509), ("3.8.40", "GB", 16509), ("18.156.20", "DE", 16509), ("35.200.10", "JP", 396982),
+    ("35.244.10", "IN", 396982), ("45.79.10", "US", 63949),
+)
+ANONYMIZING = (  # hosting companies whose address space is mostly rented by VPN providers
+    ("146.70.20", "DE", 9009), ("89.45.90", "US", 9009), ("37.120.200", "GB", 9009), ("194.127.172", "NL", 62240), ("212.102.40", "US", 60068),
+    ("138.199.20", "CH", 60068), ("89.187.160", "JP", 60068), ("37.19.200", "US", 212238), ("169.150.200", "CZ", 60068), ("198.54.128", "US", 11878),
+    ("209.127.10", "CA", 55286), ("185.59.220", "DE", 60068),
+)
 
 
-def _public_networks(count: int = 64, seed: int = 8333) -> list[IPv4Network]:
-    """Pick a fixed, deterministic set of public /24 networks.
-
-    Documentation (RFC 5737), private, CGNAT, multicast and reserved blocks are
-    excluded because they can never resolve in a real GeoIP database.
-    """
-    picker = random.Random(seed)
-    networks: list[IPv4Network] = []
-    while len(networks) < count:
-        network = IPv4Network((picker.getrandbits(24) << 8, 24))
-        if _is_public_network(network) and network not in networks:
-            networks.append(network)
-    return networks
+def _networks(table: tuple[tuple[str, str, int], ...]) -> list[IPv4Network]:
+    return [IPv4Network(f"{prefix}.0/24") for prefix, _, _ in table]
 
 
-NETWORK_RANGES = _public_networks()
-# Network roles: home broadband, service datacenters, and an anonymising pool.
-RESIDENTIAL_NETWORKS = NETWORK_RANGES[:40]
-DATACENTER_NETWORKS = NETWORK_RANGES[40:52]
-ANONYMIZING_NETWORKS = NETWORK_RANGES[52:]
-# Synthetic country/ASN per network, used only when no GeoIP database is present.
-NETWORK_COUNTRY = {network: COUNTRIES[index % len(COUNTRIES)] for index, network in enumerate(NETWORK_RANGES)}
-NETWORK_ASN = {network: 64512 + index // 2 for index, network in enumerate(NETWORK_RANGES)}
+RESIDENTIAL_NETWORKS = _networks(RESIDENTIAL)
+DATACENTER_NETWORKS = _networks(DATACENTER)
+ANONYMIZING_NETWORKS = _networks(ANONYMIZING)
+NETWORK_RANGES = [*RESIDENTIAL_NETWORKS, *DATACENTER_NETWORKS, *ANONYMIZING_NETWORKS]
+# Country and ASN columns of the capture: what a sensor with its own GeoIP lookup would have logged.
+NETWORK_COUNTRY = {network: country for network, (_, country, _) in zip(NETWORK_RANGES, (*RESIDENTIAL, *DATACENTER, *ANONYMIZING))}
+NETWORK_ASN = {network: asn for network, (_, _, asn) in zip(NETWORK_RANGES, (*RESIDENTIAL, *DATACENTER, *ANONYMIZING))}
 # Reachable (listening) full nodes that relay transactions: dst_ip is drawn from these.
 _peer_picker = random.Random(18333)
 LISTENING_PEERS = [str(IPv4Address(int(network.network_address) + _peer_picker.randint(1, 254))) for network in NETWORK_RANGES for _ in range(4)]
@@ -721,7 +727,7 @@ def validate_record(record: dict[str, Any]) -> list[str]:
         except (ValueError, TypeError):
             errors.append(f"Invalid IPv4 in {ip_field}")
             continue
-        if not _is_public_network(IPv4Network(f"{address}/32")):
+        if not address.is_global or address.is_multicast or address.is_reserved:
             errors.append(f"Non-public IPv4 in {ip_field}")
     for port_field in ["src_port", "dst_port"]:
         port = record.get(port_field)

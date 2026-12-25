@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  DATASET_ACCEPT,
+  addExample,
   apiErrorMessage,
   deleteDataset,
   getActorAlerts,
   getClusters,
   getHealth,
   getIpAlerts,
+  getMonitors,
   getOverview,
   getPatterns,
   getProgress,
@@ -15,15 +16,25 @@ import {
   isNotAnalysed,
   listDatasets,
   startAnalysis,
+  startMonitor,
+  stopMonitor,
+  unlock,
   updateSeeds,
   uploadDataset,
 } from './api/client.js';
 import useApi from './lib/useApi.js';
+import useMonitor, { isRunning } from './lib/useMonitor.js';
 import { asArray, fmtBytes, fmtSeconds, plural, setStandardPorts } from './lib/format.js';
 import { DEFAULT_SECTIONS, SECTIONS, readHash, writeHash } from './lib/hash.js';
 import TopBar from './components/TopBar.jsx';
 import SeedsDrawer from './components/SeedsDrawer.jsx';
-import KpiStrip from './components/KpiStrip.jsx';
+import Start from './components/Start.jsx';
+import UploadDrawer from './components/UploadDrawer.jsx';
+import Findings from './components/Findings.jsx';
+import Footer from './components/Footer.jsx';
+import Icon from './components/Icon.jsx';
+import LivePanel from './components/monitor/LivePanel.jsx';
+import MonitorDrawer from './components/monitor/MonitorDrawer.jsx';
 import ActivitySection from './components/ActivitySection.jsx';
 import DataQuality from './components/DataQuality.jsx';
 import LeadsPanel from './components/LeadsPanel.jsx';
@@ -44,8 +55,8 @@ const DEFAULT_QUERY = {
   actors: { level: '', limit: 300 },
   ips: { level: '', limit: 300, relays: false },
 };
-// Ids of these lead types survive a new analysis; actor, pattern and community numbers do not.
-const STABLE_TYPES = ['wallet', 'transaction', 'ip'];
+// These lead types keep their ids in a new analysis; communities are numbered afresh.
+const STABLE_TYPES = ['wallet', 'transaction', 'ip', 'actor', 'pattern'];
 
 function readStored(key) {
   try {
@@ -99,6 +110,17 @@ function selectionFromHash(parsed) {
   return { ...parsed.selection, view };
 }
 
+/** The ownership heuristics can glue unrelated people together; say so when a group had to be taken apart. */
+function CollapsedNotice({ groups }) {
+  const wallets = groups.reduce((sum, group) => sum + (Number(group.addresses) || 0), 0);
+  return (
+    <p className="note" role="note">
+      {plural(groups.length, 'group')} of wallets ({plural(wallets, 'wallet')}) looked like one owner but mostly paid {groups.length === 1 ? 'itself' : 'themselves'}, which is what
+      wrongly merged owners look like. {groups.length === 1 ? 'It was' : 'They were'} split up again and {groups.length === 1 ? 'is' : 'are'} linked only on repeated evidence.
+    </p>
+  );
+}
+
 export default function App() {
   const [initial] = useState(readHash);
 
@@ -142,28 +164,70 @@ export default function App() {
 
   // ── Health (polled) ───────────────────────────────────────────────────
   const [health, setHealth] = useState({ status: 'loading' });
-  useEffect(() => {
-    let alive = true;
-    const check = () => getHealth()
-      .then((data) => alive && setHealth({ status: 'success', data }))
-      .catch((error) => alive && setHealth({ status: 'error', error }));
-    check();
-    const timer = setInterval(check, 30000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
+  const healthCall = useRef(0);
+  const checkHealth = useCallback(async () => {
+    const call = ++healthCall.current;
+    const next = await getHealth().then((data) => ({ status: 'success', data }), (error) => ({ status: 'error', error }));
+    // A slow answer from before the unlocking must not lock the page again, and a missed one does not change what is known.
+    if (call === healthCall.current) setHealth((known) => ({ data: known.data, ...next }));
+    return next;
   }, []);
+  useEffect(() => {
+    checkHealth();
+    const timer = setInterval(checkHealth, 30000);
+    return () => clearInterval(timer);
+  }, [checkHealth]);
+
+  // On a public address everybody may look, and only a browser that has shown the owner key may change anything.
+  const readOnly = Boolean(health.data?.read_only);
+  /** Resolves to what went wrong, or ''. */
+  const unlockService = async (key) => {
+    try {
+      await unlock(key);
+    } catch (error) {
+      return apiErrorMessage(error, 'Unlocking');
+    }
+    const { data, error } = await checkHealth();
+    if (error) return apiErrorMessage(error, 'Unlocking');
+    return data.read_only ? 'The key is right, but this browser did not remember it. Allow cookies for this page and try again.' : '';
+  };
 
   // ── Overview + leads (refetched whenever `refresh` changes) ─────────
   const [refresh, setRefresh] = useState(0);
-  const scope = datasetId ? `${datasetId}|${refresh}` : null;
+  // Counts the arrivals of a live capture. Kept apart from `refresh`: the lead that is being read is not replaced by them.
+  const [arrival, setArrival] = useState(0);
+  const scope = datasetId ? `${datasetId}|${refresh}|${arrival}` : null;
+
+  // ── Live monitoring ───────────────────────────────────────────────────
+  const [monitorCheck, setMonitorCheck] = useState(0);
+  const [follow, setFollow] = useState(0);
+  const monitors = useApi(`monitors|${monitorCheck}`, (signal) => getMonitors(signal), { keepWithin: 'monitors' });
+  const isLive = Boolean(dataset?.live);
+  const live = useMonitor(isLive ? datasetId : null, {
+    onChange: (status, first) => { if (!first) setArrival((value) => value + 1); },
+    onEnd: () => { refreshDatasets(); setMonitorCheck((value) => value + 1); },
+  }, follow);
+  // A capture that has just started to be monitored has nothing to show until its history has been analysed.
+  const readingHistory = isLive && !live?.missing && (live?.status ? isRunning(live.status) && !live.status.ready : !live?.error);
+
+  // Nothing to ask for before the first analysis has finished.
+  const neverAnalysed = Boolean(dataset) && !isLive && !dataset.analyzed_at;
   // While a re-score or a new analysis reloads the page, the previous figures stay on screen.
-  const overview = useApi(scope && `overview|${scope}`, (signal) => getOverview(datasetId, signal), { keepWithin: `overview|${datasetId}` });
+  const overview = useApi(scope && !readingHistory && !neverAnalysed ? `overview|${scope}` : null, (signal) => getOverview(datasetId, signal), { keepWithin: `overview|${datasetId}` });
   const analysed = overview.status === 'success';
   // Port highlighting follows the backend's configured set of standard ports.
   useEffect(() => setStandardPorts(overview.data?.network?.standard_ports), [overview.data]);
-  const notAnalysed = overview.status === 'error' && isNotAnalysed(overview.error);
+  const notAnalysed = neverAnalysed || (overview.status === 'error' && isNotAnalysed(overview.error));
+  const elsewhere = monitors.data?.active;
+  const monitoring = isLive && isRunning(live?.status)
+    ? { ...live.status, dataset_id: datasetId }
+    : elsewhere && elsewhere.dataset_id !== datasetId ? elsewhere : null;
+  const watchedElsewhere = Boolean(elsewhere && elsewhere.dataset_id !== datasetId);
+  useEffect(() => {
+    if (!watchedElsewhere) return undefined;
+    const timer = setInterval(() => setMonitorCheck((value) => value + 1), 15000);
+    return () => clearInterval(timer);
+  }, [watchedElsewhere]);
 
   const [leadsTab, setLeadsTab] = useState(initial.tab || 'wallets');
   const [openedTabs, setOpenedTabs] = useState(() => new Set(['wallets', initial.tab || 'wallets']));
@@ -176,6 +240,11 @@ export default function App() {
   const changeQuery = useCallback((tab, patch) => {
     setLeadQuery((current) => ({ ...current, [tab]: { ...current[tab], ...patch } }));
   }, []);
+  // The filters that only narrow what is listed; kept here so other parts of the page can set them.
+  const [leadFilters, setLeadFilters] = useState({});
+  const changeFilter = useCallback((tab, patch) => {
+    setLeadFilters((current) => ({ ...current, [tab]: { ...current[tab], ...patch } }));
+  }, []);
   const leadKey = (tab, variant = '') => (analysed && openedTabs.has(tab) ? `${tab}|${scope}|${variant}` : null);
   const variant = (tab) => Object.values(leadQuery[tab]).join('|');
   const leadArgs = (tab) => ({ limit: leadQuery[tab].limit, level: leadQuery[tab].level || undefined });
@@ -184,8 +253,8 @@ export default function App() {
     transactions: useApi(leadKey('transactions', variant('transactions')), (signal) => getTransactionAlerts(datasetId, leadArgs('transactions'), signal), { keepWithin: `transactions|${datasetId}` }),
     actors: useApi(leadKey('actors', variant('actors')), (signal) => getActorAlerts(datasetId, leadArgs('actors'), signal), { keepWithin: `actors|${datasetId}` }),
     ips: useApi(leadKey('ips', variant('ips')), (signal) => getIpAlerts(datasetId, { ...leadArgs('ips'), includeRelays: leadQuery.ips.relays }, signal), { keepWithin: `ips|${datasetId}` }),
-    patterns: useApi(leadKey('patterns'), (signal) => getPatterns(datasetId, {}, signal)),
-    communities: useApi(leadKey('communities'), (signal) => getClusters(datasetId, signal)),
+    patterns: useApi(leadKey('patterns'), (signal) => getPatterns(datasetId, {}, signal), { keepWithin: `patterns|${datasetId}` }),
+    communities: useApi(leadKey('communities'), (signal) => getClusters(datasetId, signal), { keepWithin: `communities|${datasetId}` }),
   };
 
   // ── Selection + history (scoped to the dataset) ─────────────────────
@@ -290,7 +359,7 @@ export default function App() {
   }, [openTab]);
 
   useEffect(() => {
-    document.title = dataset?.filename ? `${dataset.filename} · Bitcoin Investigation Platform` : 'Bitcoin Investigation Platform';
+    document.title = dataset?.filename ? `${dataset.filename} - Bitcoin Investigation Platform` : 'Bitcoin Investigation Platform';
   }, [dataset?.filename]);
 
   // ── Seeds ─────────────────────────────────────────────────────────────
@@ -312,6 +381,7 @@ export default function App() {
     setBanner(null);
     setUnknownSeeds([]);
     setLeadQuery(DEFAULT_QUERY);
+    setLeadFilters({});
     store(DATASET_KEY, id);
   }, []);
 
@@ -330,7 +400,7 @@ export default function App() {
         const took = progress.elapsed_seconds > 0 ? ` in ${fmtSeconds(progress.elapsed_seconds)}` : '';
         if (finishedId === datasetId) {
           setRefresh((value) => value + 1);
-          // Actor, pattern and community numbers are reassigned by a new analysis.
+          // What is numbered afresh cannot be reopened by its number.
           setNav((state) => (state.datasetId === finishedId && state.current && !STABLE_TYPES.includes(state.current.type)
             ? { datasetId: finishedId, current: null, history: [] }
             : { ...state, history: state.history.filter((item) => STABLE_TYPES.includes(item.type)) }));
@@ -339,7 +409,8 @@ export default function App() {
           setBanner({ kind: 'success', text: `Analysis of ${name} completed${took}.`, action: { label: 'Open it', open: finishedId } });
         }
       } else if (progress.status === 'failed') {
-        setBanner({ kind: 'error', text: `Analysis of ${name} failed: ${progress.error || 'no reason was reported'}` });
+        // The page of the dataset itself says why; the banner is for whoever has moved on to another one.
+        if (finishedId !== datasetId || analysed) setBanner({ kind: 'error', text: `Analysis of ${name} failed: ${progress.error || 'no reason was reported'}` });
       } else if (progress.status === 'unreachable') {
         setBanner({ kind: 'error', text: `Lost contact with the backend while ${name} was being analysed. ${progress.error || ''}`.trim() });
       } else {
@@ -388,13 +459,10 @@ export default function App() {
     setJob({ datasetId: dataset.dataset_id, name: dataset.filename || dataset.dataset_id, stage: 'Analysing', fraction: 0, elapsed: 0 });
   }, [dataset, job]);
 
-  const runAnalyze = async (targetId = datasetId) => {
-    if (!targetId || busy || job) return;
-    const target = datasets?.find((d) => d.dataset_id === targetId);
-    const seedList = analysed && targetId === datasetId ? asArray(overview.data?.seeds) : asArray(pendingSeeds[targetId]);
+  const startJob = async (targetId, name, seedList) => {
     setBanner(null);
     followedRef.current.add(targetId);
-    setJob({ datasetId: targetId, name: target?.filename || targetId, stage: 'Starting', fraction: 0, elapsed: 0 });
+    setJob({ datasetId: targetId, name: name || targetId, stage: 'Starting', fraction: 0, elapsed: 0 });
     try {
       await startAnalysis(targetId, seedList);
       refreshDatasets();
@@ -405,12 +473,34 @@ export default function App() {
     }
   };
 
+  const runAnalyze = (targetId = datasetId) => {
+    if (!targetId || busy || job) return;
+    const target = datasets?.find((d) => d.dataset_id === targetId);
+    // Undefined: the server keeps the seeds of the stored analysis, if there is one.
+    startJob(targetId, target?.filename, analysed && targetId === datasetId ? asArray(overview.data?.seeds) : pendingSeeds[targetId]);
+  };
+
+  const openExample = async () => {
+    if (busy || job) return;
+    setBusy({ kind: 'upload', label: 'Loading the example…' });
+    try {
+      const meta = await addExample();
+      await refreshDatasets();
+      chooseDataset(meta.dataset_id);
+      await startJob(meta.dataset_id, meta.filename, meta.seed_wallets);
+    } catch (error) {
+      setBanner({ kind: 'error', text: `The example could not be loaded: ${apiErrorMessage(error, 'Loading the example')}` });
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const applySeeds = async (nextSeeds) => {
     if (!datasetId || busy) return false;
     if (!analysed) {
       setPendingSeeds((current) => ({ ...current, [datasetId]: nextSeeds }));
       setUnknownSeeds([]);
-      setBanner({ kind: 'info', text: `${plural(nextSeeds.length, 'seed wallet')} will be used when you run Analyze.` });
+      setBanner({ kind: 'info', text: `${plural(nextSeeds.length, 'seed wallet')} will be used when you run the analysis.` });
       return true;
     }
     if (job?.datasetId === datasetId) {
@@ -444,20 +534,22 @@ export default function App() {
     return applySeeds(next);
   };
 
-  const fileRef = useRef(null);
+  const [uploadOpen, setUploadOpen] = useState(false);
   const upload = async (file) => {
-    if (!file || busy) return;
-    setBusy({ kind: 'upload', label: `Uploading ${file.name}…` });
+    if (busy) return;
+    const report = (share) => setBusy({ kind: 'upload', label: share < 1 ? `Uploading ${file.name}: ${Math.floor(share * 100)}%` : `Storing ${file.name}…` });
+    setUploadOpen(false);
     setBanner(null);
+    report(0);
     try {
-      const meta = await uploadDataset(file);
+      const meta = await uploadDataset(file, report);
       await refreshDatasets();
       if (meta?.dataset_id) chooseDataset(meta.dataset_id);
       const size = fmtBytes(meta?.size_bytes);
       setBanner({
         kind: 'success',
         text: `Uploaded ${meta?.filename || file.name}${size ? ` (${size})` : ''}. Add seed wallets if you have any, then run the analysis.`,
-        action: meta?.dataset_id ? { label: 'Analyze now', analyze: meta.dataset_id } : null,
+        action: meta?.dataset_id ? { label: 'Analyse now', analyze: meta.dataset_id } : null,
       });
     } catch (error) {
       setBanner({ kind: 'error', text: `Upload failed: ${apiErrorMessage(error, 'Upload')}` });
@@ -487,11 +579,56 @@ export default function App() {
     }
   };
 
-  /** From the KPI strip: open a ranked list, optionally narrowed to one risk level. */
-  const pickLeads = useCallback((tab, level) => {
+  const [monitorOpen, setMonitorOpen] = useState(false);
+  const openMonitor = () => {
+    setMonitorCheck((value) => value + 1);
+    setMonitorOpen(true);
+  };
+  const beginMonitoring = async (options) => {
+    if (busy) return;
+    setBusy({ kind: 'monitor', label: 'Starting to monitor…' });
+    setBanner(null);
+    try {
+      const status = await startMonitor(options);
+      await refreshDatasets();
+      setMonitorOpen(false);
+      chooseDataset(status.dataset_id);
+      setFollow((value) => value + 1);
+      setMonitorCheck((value) => value + 1);
+    } catch (error) {
+      setMonitorOpen(false);
+      setBanner({ kind: 'error', text: `Monitoring could not start: ${apiErrorMessage(error, 'Monitoring')}` });
+    } finally {
+      setBusy(null);
+    }
+  };
+  const endMonitoring = async (id) => {
+    if (busy) return;
+    setBusy({ kind: 'monitor', label: 'Stopping when the current analysis is done…' });
+    try {
+      await stopMonitor(id);
+      await refreshDatasets();
+      setMonitorOpen(false);
+    } catch (error) {
+      setBanner({ kind: 'error', text: `Monitoring could not be stopped: ${apiErrorMessage(error, 'Monitoring')}` });
+    } finally {
+      setMonitorCheck((value) => value + 1);
+      setBusy(null);
+    }
+  };
+
+  /** From elsewhere on the page: open a list of leads, narrowed by `query` (on the server) and `filter` (what is listed). */
+  const pickLeads = useCallback((tab, query = {}, filter = {}) => {
     openTab(tab);
-    changeQuery(tab, { level });
-    requestAnimationFrame(() => document.getElementById('leads-title')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }));
+    if (tab in DEFAULT_QUERY) changeQuery(tab, query);
+    setLeadFilters((current) => ({ ...current, [tab]: filter }));
+    requestAnimationFrame(() => {
+      const list = document.getElementById('leads-title');
+      if (!list) return;
+      const bar = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--topbar-h')) || 48;
+      const { top } = list.getBoundingClientRect();
+      if (top < bar || top > window.innerHeight - 240) window.scrollTo({ top: window.scrollY + top - bar - 24, behavior: 'smooth' });
+    });
   }, [openTab, changeQuery]);
 
   const runBannerAction = () => {
@@ -503,6 +640,20 @@ export default function App() {
 
   // ── Render ────────────────────────────────────────────────────────────
   const analysingThis = Boolean(job && job.datasetId === datasetId);
+  const livePanel = isLive && !live?.missing && (
+    <ErrorBoundary compact>
+      <LivePanel
+        live={live}
+        datasetId={datasetId}
+        selection={selection}
+        busy={busy?.kind === 'monitor'}
+        readOnly={readOnly}
+        onStop={() => endMonitoring(datasetId)}
+        onContinue={() => beginMonitoring({ mode: 'folder', dataset_id: datasetId, threshold: live?.status?.threshold || 'HIGH' })}
+        onSelect={select}
+      />
+    </ErrorBoundary>
+  );
   let content;
   if (datasets === null) {
     content = <StatusBox kind="loading" title="Loading datasets…" />;
@@ -513,16 +664,9 @@ export default function App() {
       </StatusBox>
     );
   } else if (!datasets.length) {
-    content = (
-      <StatusBox
-        kind="empty"
-        title="No datasets yet"
-        action={<button type="button" className="btn btn-primary" onClick={() => fileRef.current?.click()} disabled={Boolean(busy)}>Upload dataset</button>}
-      >
-        Upload transaction and network metadata as CSV, TSV, JSON, JSON Lines or XML (each may be gzip-compressed).
-        One row per sighting of a transaction; a transaction seen from several IPs may appear on several rows.
-      </StatusBox>
-    );
+    content = <Start onExample={openExample} onUpload={() => setUploadOpen(true)} onMonitor={openMonitor} busy={Boolean(busy)} readOnly={readOnly} isPublic={Boolean(health.data?.public)} />;
+  } else if (readingHistory) {
+    content = livePanel;
   } else if (overview.status === 'loading') {
     content = <StatusBox kind="loading" title="Loading the analysis…" />;
   } else if (analysingThis && !analysed) {
@@ -533,8 +677,8 @@ export default function App() {
       </div>
     );
   } else if (notAnalysed) {
-    const detail = apiErrorMessage(overview.error);
-    const outdated = /outdated/i.test(detail);
+    const detail = overview.error ? apiErrorMessage(overview.error) : '';
+    const outdated = /another version/i.test(detail);
     const failed = dataset?.analysis_status === 'failed';
     const name = dataset?.filename || 'This dataset';
     content = (
@@ -543,8 +687,8 @@ export default function App() {
         title={outdated ? `${name} must be analysed again` : failed ? `The analysis of ${name} failed` : `${name} has not been analysed yet`}
         action={(
           <div className="status-actions">
-            <button type="button" className="btn" onClick={() => setSeedsOpen(true)} disabled={Boolean(busy)}>Seeds ({seeds.length})</button>
-            <button type="button" className="btn btn-primary" onClick={() => runAnalyze()} disabled={Boolean(busy) || Boolean(job)}>Analyze now</button>
+            {!outdated && <button type="button" className="btn" onClick={() => setSeedsOpen(true)} disabled={Boolean(busy)}>{seeds.length ? `Seeds (${seeds.length})` : 'Add seeds'}</button>}
+            <button type="button" className="btn btn-primary" onClick={() => runAnalyze()} disabled={Boolean(busy) || Boolean(job) || readOnly}>Analyse now</button>
           </div>
         )}
       >
@@ -552,12 +696,13 @@ export default function App() {
           <p className="error-text">{dataset?.error_message || 'No reason was reported.'}</p>
         )}
         {outdated
-          ? detail
+          ? 'Its analysis was made by another version of this program. The seeds are kept.'
           : failed
-            ? 'Correct the file and upload it again, or run the analysis once more.'
-            : 'Optionally add known illicit seed wallets first, then run the analysis. It runs in the background and reports its progress.'}
+            ? 'Correct the file and upload it again.'
+            : 'If you know illicit wallets, add them as seeds first. The analysis runs in the background and shows its progress.'}
       </StatusBox>
     );
+    if (isLive) content = <>{livePanel}{content}</>;
   } else if (overview.status === 'error') {
     content = (
       <StatusBox kind="error" title="Could not load the analysis" action={<button type="button" className="btn" onClick={overview.reload}>Retry</button>}>
@@ -568,10 +713,9 @@ export default function App() {
     const ov = overview.data || {};
     content = (
       <>
-        <KpiStrip overview={ov} onPick={pickLeads} />
-        <ErrorBoundary compact>
-          <ActivitySection overview={ov} open={openSections.includes('activity')} onToggle={(value) => toggleSection('activity', value)} />
-        </ErrorBoundary>
+        <Findings overview={ov} onPick={pickLeads} />
+        {asArray(ov.collapsed_groups).length > 0 && <CollapsedNotice groups={ov.collapsed_groups} />}
+        {livePanel}
         <ErrorBoundary>
           <div className="workspace">
             <LeadsPanel
@@ -584,11 +728,14 @@ export default function App() {
               onSelect={select}
               query={leadQuery}
               onQueryChange={changeQuery}
+              filters={leadFilters}
+              onFilterChange={changeFilter}
             />
             <InvestigationPanel
               key={datasetId}
               datasetId={datasetId}
               refresh={refresh}
+              arrival={arrival}
               selection={selection}
               history={navForDataset.history}
               onBack={back}
@@ -596,12 +743,15 @@ export default function App() {
               onViewChange={changeView}
               seedSet={seedSet}
               onToggleSeed={toggleSeed}
-              busy={Boolean(busy) || analysingThis}
+              busy={Boolean(busy) || analysingThis || readOnly}
               patternsLead={leads.patterns}
               communitiesLead={leads.communities}
               leadsLoading={leads.wallets.status === 'loading'}
             />
           </div>
+        </ErrorBoundary>
+        <ErrorBoundary compact>
+          <ActivitySection overview={ov} onPick={pickLeads} open={openSections.includes('activity')} onToggle={(value) => toggleSection('activity', value)} />
         </ErrorBoundary>
         <ErrorBoundary compact>
           <DataQuality overview={ov} open={openSections.includes('quality')} onToggle={(value) => toggleSection('quality', value)} />
@@ -619,9 +769,10 @@ export default function App() {
         datasets={datasets || []}
         datasetId={datasetId}
         onDatasetChange={chooseDataset}
-        onUploadClick={() => fileRef.current?.click()}
+        onUploadClick={() => setUploadOpen(true)}
         onAnalyze={() => runAnalyze()}
         onOpenSeeds={() => setSeedsOpen(true)}
+        onOpenMonitor={openMonitor}
         onDelete={() => dataset && setConfirmDelete(dataset)}
         onSelect={select}
         seedCount={seeds.length}
@@ -629,25 +780,11 @@ export default function App() {
         job={analysingThis && !analysed ? null : job}
         analysing={Boolean(job)}
         analysingThis={analysingThis}
+        monitoring={monitoring}
         health={health}
+        readOnly={readOnly}
         analysed={analysed}
       />
-      <input
-        ref={fileRef}
-        type="file"
-        accept={DATASET_ACCEPT}
-        className="sr-only"
-        tabIndex={-1}
-        aria-hidden="true"
-        onChange={(event) => {
-          const file = event.target.files?.[0];
-          event.target.value = '';
-          if (file) upload(file);
-        }}
-      />
-      <p className="disclaimer" role="note">
-        Results are investigative leads, not proof of identity, ownership or criminal activity.
-      </p>
       {banner && (
         <div className={`banner banner-${banner.kind}`} role={banner.kind === 'error' ? 'alert' : 'status'}>
           <span>{banner.text}</span>
@@ -657,16 +794,34 @@ export default function App() {
                 {banner.action.label}
               </button>
             )}
-            <button type="button" className="icon-button" onClick={() => setBanner(null)} aria-label="Dismiss message">✕</button>
+            <button type="button" className="icon-button" onClick={() => setBanner(null)} aria-label="Dismiss message"><Icon name="close" size={14} /></button>
           </span>
         </div>
       )}
       <main className="main">{content}</main>
+      <Footer overview={analysed ? overview.data : null} health={health} />
+      {uploadOpen && <UploadDrawer service={health.data || {}} onUnlock={unlockService} onUpload={upload} onClose={() => setUploadOpen(false)} />}
+      {monitorOpen && (
+        <MonitorDrawer
+          key={datasetId || 'none'}
+          dataset={dataset}
+          seedCount={seeds.length}
+          inbox={monitors.data?.inbox}
+          active={monitoring}
+          busy={Boolean(busy)}
+          readOnly={readOnly}
+          onStart={beginMonitoring}
+          onStop={endMonitoring}
+          onOpen={(id) => { setMonitorOpen(false); chooseDataset(id); }}
+          onClose={() => setMonitorOpen(false)}
+        />
+      )}
       {seedsOpen && (
         <SeedsDrawer
           seeds={seeds}
           analysed={analysed}
           busy={Boolean(busy) || analysingThis}
+          readOnly={readOnly}
           unknownSeeds={unknownSeeds}
           onApply={applySeeds}
           onClose={() => setSeedsOpen(false)}

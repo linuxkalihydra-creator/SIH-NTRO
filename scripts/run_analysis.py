@@ -65,8 +65,9 @@ def main() -> None:
     print(f"Wallet risk: {overview['risk_distribution']} | Actor risk: {overview['actor_risk_distribution']} | IP risk: {overview['ip_risk_distribution']}")
     evaluation = overview["evaluation"]
     if evaluation.get("labels_available"):
-        print(f"Against the dataset's behaviour labels: transaction ROC-AUC {evaluation.get('transaction_auc')}, "
-              f"HIGH+ precision {evaluation.get('high_risk_precision')} (wallet-level metrics: scripts/evaluate_models.py).")
+        illicit, ordinary = evaluation["illicit"], evaluation["ordinary"]
+        print(f"Against the dataset's behaviour labels: {illicit['reached']:,} of {illicit['transactions']:,} illicit transactions lead to a finding at HIGH or above, "
+              f"and {ordinary['reached']:,} of {ordinary['transactions']:,} ordinary ones (wallet-level metrics: scripts/evaluate_models.py).")
 
     leads = [alert for alert in investigation.wallet_alerts(args.top + len(seeds)) if not alert["is_seed"]][: args.top]
     if leads:
@@ -82,7 +83,7 @@ def main() -> None:
     for warning in result.warnings:
         if args.neo4j:
             print(f"\nNote: {warning}")
-    print(f"\nOutputs written to {result.output_dir}")
+    print(f"\nOutputs written to {result.output_dir} (open {Path(result.output_dir) / 'case_report.html'} in a browser for the printable report)")
 
 
 if __name__ == "__main__":

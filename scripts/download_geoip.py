@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Download the open DB-IP Lite country and ASN databases (MaxMind .mmdb format) once, before going offline.
+"""Replace the bundled GeoIP databases by the current month's DB-IP Lite edition (optional, needs the internet once).
 
-DB-IP Lite is published under CC BY 4.0 and needs no account or license key, unlike
-MaxMind GeoLite2 (which also works: put GeoLite2-Country.mmdb / GeoLite2-ASN.mmdb in
-data/geoip/ instead). The files are gitignored; attribution: "IP Geolocation by DB-IP"
-(https://db-ip.com).
+The project ships a DB-IP Lite edition (data/geoip/*.mmdb.xz), so this is only needed for
+fresher data. The downloaded .mmdb files take precedence and are gitignored; ``--bundle``
+compresses them into the committed .mmdb.xz files instead. DB-IP Lite is published under
+CC BY 4.0 and needs no account; attribution: "IP Geolocation by DB-IP" (https://db-ip.com).
+MaxMind GeoLite2 also works: put GeoLite2-Country.mmdb / GeoLite2-ASN.mmdb in data/geoip/.
 """
 
 from __future__ import annotations
 
 import argparse
 import gzip
+import lzma
 import shutil
 import sys
 import urllib.error
@@ -49,11 +51,19 @@ def download(name: str, output_dir: Path) -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--output-dir", default="data/geoip")
+    parser.add_argument("--bundle", action="store_true", help="compress the download into the committed .mmdb.xz files")
     args = parser.parse_args()
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     for name in DATABASES.values():
-        download(name, output_dir)
+        target = download(name, output_dir)
+        if args.bundle:
+            with target.open("rb") as source, lzma.open(f"{target}.xz", "wb", preset=9 | lzma.PRESET_EXTREME) as packed:
+                shutil.copyfileobj(source, packed)
+            target.unlink()
+            print(f"Bundled {target}.xz ({Path(f'{target}.xz').stat().st_size / 1e6:.1f} MB)")
+    if args.bundle:
+        return
     try:  # a lookup proves the file is usable; the download itself needs nothing but the standard library
         import geoip2.database
     except ImportError:

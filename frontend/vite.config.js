@@ -19,5 +19,7 @@ export default defineConfig({
   build: {
     // Cytoscape is loaded on demand as its own chunk; it is large but only fetched for graphs.
     chunkSizeWarningLimit: 700,
+    // The licences of the bundled packages travel with the build (those of the fonts are in public/assets).
+    license: { fileName: 'assets/licenses.txt' },
   },
 })

@@ -3,6 +3,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { apiErrorMessage, isNotAnalysed, isNotFound } from '../api/client.js';
 import { fmtPct, isNum, normLevel, truncateId } from '../lib/format.js';
+import { useDismiss } from '../lib/hooks.js';
+import Icon from './Icon.jsx';
 
 const SHORT_LEVEL = { CRITICAL: 'CRIT', HIGH: 'HIGH', MEDIUM: 'MED', LOW: 'LOW' };
 
@@ -17,11 +19,11 @@ export function RiskBadge({ level, score, compact = false }) {
   );
 }
 
-export function ConfidenceMeter({ value, label = 'Confidence' }) {
+export function ConfidenceMeter({ value, label = 'Confidence', title }) {
   if (!isNum(value)) return null;
   const pct = Math.max(0, Math.min(1, value));
   return (
-    <span className="confidence" title={`${label}: ${fmtPct(pct)}`}>
+    <span className="confidence" title={title || `${label}: ${fmtPct(pct)}`}>
       <span className="confidence-label">{label}</span>
       <span className="confidence-track" aria-hidden="true">
         <span className="confidence-fill" style={{ width: `${pct * 100}%` }} />
@@ -35,7 +37,7 @@ export function Spinner({ label }) {
   return <span className="spinner" role="status" aria-label={label || 'Loading'} />;
 }
 
-export function CopyButton({ text }) {
+export function CopyButton({ text, label }) {
   const [copied, setCopied] = useState(false);
   const timer = useRef(null);
   useEffect(() => () => clearTimeout(timer.current), []);
@@ -62,8 +64,8 @@ export function CopyButton({ text }) {
   };
 
   return (
-    <button type="button" className="icon-button copy-button" onClick={copy} title="Copy full id" aria-label={`Copy ${text}`}>
-      {copied ? '✓' : '⧉'}
+    <button type="button" className="icon-button copy-button" onClick={copy} title={label || 'Copy the full id'} aria-label={label || `Copy ${text}`}>
+      <Icon name={copied ? 'check' : 'copy'} size={14} />
     </button>
   );
 }
@@ -103,10 +105,10 @@ export function EntityLink({ type, id, onSelect, level, head = 8, tail = 6, data
 }
 
 const TAGS = {
-  seed: { label: 'SEED', short: 'SEED', className: 'seed-tag', title: 'Known illicit seed wallet supplied by the investigator' },
-  'cash-out': { label: 'cash-out point', short: 'cash-out', className: 'tag tag-cashout', title: 'Dirty funds arriving at a service-like entity: the service can identify the depositor' },
+  seed: { label: 'known seed', short: 'seed', className: 'seed-tag', title: 'Known illicit seed wallet supplied by the investigator' },
+  'cash-out': { label: 'cash-out point', short: 'cash-out', className: 'tag tag-cashout', title: 'Dirty funds arriving at a service: the service can identify the depositor' },
   structure: { label: 'in a structure', short: 'structure', className: 'tag tag-structure', title: 'Inside a detected laundering structure' },
-  service: { label: 'service-like', short: 'service', className: 'tag tag-service', title: 'Its entity deals with many counterparties (exchange, merchant or processor)' },
+  service: { label: 'service', short: 'service', className: 'tag tag-service', title: 'Deals with many unrelated counterparties, as an exchange, merchant or payment processor does' },
 };
 const TAG_ORDER = Object.keys(TAGS);
 
@@ -207,6 +209,7 @@ export function Segmented({ options, value, onChange, label }) {
           className={`segment${option.value === value ? ' active' : ''}`}
           aria-pressed={option.value === value}
           title={option.title}
+          disabled={option.disabled}
           onClick={() => onChange(option.value)}
         >
           {option.label}
@@ -236,6 +239,64 @@ export function Collapsible({ title, hint, open, onToggle, children, className =
       </summary>
       {open && <div className="fold-body">{children}</div>}
     </details>
+  );
+}
+
+/** A button that opens a short list of links or actions below itself. Choosing one closes it. */
+export function Menu({ label, icon, title, disabled = false, children }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef(null);
+  useDismiss(ref, open, () => setOpen(false));
+  return (
+    <div className="menu" ref={ref}>
+      <button
+        type="button"
+        className={`btn${icon ? ' btn-icon' : ''}`}
+        aria-haspopup="true"
+        aria-expanded={open}
+        aria-label={icon ? label : undefined}
+        disabled={disabled}
+        title={title}
+        onClick={() => setOpen((value) => !value)}
+      >
+        {icon ? <Icon name={icon} /> : <>{label} <Icon name="down" size={13} /></>}
+      </button>
+      {open && (
+        <div className="menu-pop" role="presentation" onClick={(event) => { if (event.target.closest('a, button')) setOpen(false); }}>
+          {children}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** A panel that slides over the page from the right. Escape and a press outside close it; focus returns to where it was. */
+export function Drawer({ id, title, onClose, children, focus = 'textarea, select, input, button' }) {
+  const dialogRef = useRef(null);
+  const closeRef = useRef(onClose);
+  useEffect(() => { closeRef.current = onClose; }, [onClose]);
+  useEffect(() => {
+    const previous = document.activeElement;
+    dialogRef.current?.querySelector('.drawer-body')?.querySelector(focus)?.focus();
+    const onKey = (event) => {
+      if (event.key === 'Escape') closeRef.current();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      previous?.focus?.();
+    };
+  }, [focus]);
+  return (
+    <div className="overlay" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <aside className="drawer" role="dialog" aria-modal="true" aria-labelledby={id} ref={dialogRef}>
+        <div className="drawer-head">
+          <h2 id={id}>{title}</h2>
+          <button type="button" className="icon-button" onClick={onClose} aria-label={`Close ${title}`}><Icon name="close" /></button>
+        </div>
+        <div className="drawer-body">{children}</div>
+      </aside>
+    </div>
   );
 }
 
