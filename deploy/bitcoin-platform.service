@@ -9,6 +9,7 @@ DynamicUser=yes
 StateDirectory=bitcoin-platform
 WorkingDirectory=/srv/bitcoin-platform
 BindReadOnlyPaths=@VENV@:/srv/bitcoin-platform/.venv
+BindReadOnlyPaths=@PYTHON@
 Environment=DATASET_STORE_DIR=/var/lib/bitcoin-platform/datasets MONITOR_INBOX=/var/lib/bitcoin-platform/inbox
 Environment=DATA_ROOTS=/srv/bitcoin-platform/data MAX_UPLOAD_MB=30 CACHED_ANALYSES=2 PYTHONDONTWRITEBYTECODE=1
 # ADMIN_KEY: without it, a visitor may only look.

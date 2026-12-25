@@ -53,6 +53,27 @@ def test_an_interrupted_installation_is_not_taken_for_a_complete_one(project):
     assert result.returncode == 1 and "Python 3.12 or newer is required" in result.stderr and "No module named" not in result.stderr
 
 
+def test_a_machine_without_a_suitable_python_gets_a_private_one_and_a_damaged_download_is_refused(project, tmp_path):
+    tools = tmp_path / "tools"
+    for name in ("python3", "python3.12", "python3.13", "python3.14"):
+        _stand_in(tools / name, "exit 1")
+    _stand_in(tools / "uname", "echo x86_64")
+    _stand_in(tools / "curl", 'while [ "$1" != -o ]; do shift; done; echo damaged > "$2"')
+    result = _run(["bash", "run.sh"], project, tools, PORT="1")
+    assert result.returncode == 1 and "fetching a private one" in result.stdout and "download of uv is damaged" in result.stderr
+    assert list((project / ".tools").iterdir()) == [] and not (project / ".venv").exists()
+
+
+def test_a_newer_python_next_to_an_old_python3_is_used(project, tmp_path):
+    tools = tmp_path / "tools"
+    for name in ("python3", "python3.12"):
+        _stand_in(tools / name, "exit 1")
+    _stand_in(tools / "python3.13", f'case "$*" in *venv*) echo used > "{tmp_path}/used"; exit 1;; esac; exec "{sys._base_executable}" "$@"')
+    _stand_in(tools / "curl", "exit 1")
+    assert _run(["bash", "run.sh"], project, tools, PORT="1").returncode == 1
+    assert (tmp_path / "used").exists()
+
+
 def test_a_port_in_use_is_reported_before_anything_else_happens(project):
     with socket.create_server(("127.0.0.1", 0)) as server:
         port = str(server.getsockname()[1])

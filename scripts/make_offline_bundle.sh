@@ -48,7 +48,7 @@ fi
 say "Source tree"
 # Left out: what the target creates itself, and what belongs to this machine only (uploads, watched traffic, settings, logs).
 # GeoLite2 files stay here as well, because MaxMind's licence does not allow passing them on. The DB-IP databases go along.
-tar --exclude='./.git' --exclude='./.git-corrupted' --exclude='./.venv' --exclude='./.deps' --exclude='./wheelhouse' --exclude='./frontend/node_modules' \
+tar --exclude='./.git' --exclude='./.git-corrupted' --exclude='./.venv' --exclude='./.deps' --exclude='./.tools' --exclude='./wheelhouse' --exclude='./frontend/node_modules' \
     --exclude='./offline-bundle' --exclude='.bundle.*' --exclude="$NAME-offline.tar.gz*" --exclude='__pycache__' --exclude='.*_cache' --exclude='./.vscode' --exclude='./.idea' \
     --exclude='./data/raw' --exclude='./data/processed' --exclude='./data/inbox' --exclude='./data/geoip/GeoLite2*' --exclude='./.env' --exclude='./.env.[!e]*' --exclude='*.log' \
     -cf - . | tar -xf - -C "$STAGE"

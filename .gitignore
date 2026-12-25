@@ -16,6 +16,9 @@ htmlcov/
 # Virtual environments
 .venv/
 
+# uv and Python fetched by run.sh on a machine without a suitable Python
+.tools/
+
 # Node dependencies and logs. The built dashboard (frontend/dist) IS committed:
 # FastAPI serves it, so an offline deployment needs no Node.js.
 node_modules/

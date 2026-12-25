@@ -55,9 +55,14 @@ a printable **case report**.
 ### Requirements
 
 - Linux on an x86-64 machine, with 2 GB of memory and 1 GB of free disk space.
-  This version was tested on Ubuntu 24.04, an earlier one on Kali.
-- Python 3.12 or newer, and either [`uv`](https://docs.astral.sh/uv/) or the
-  `venv` module (`sudo apt install python3-venv`).
+  Setup was tested on Ubuntu 24.04 and on a clean Ubuntu 22.04, an earlier
+  version on Kali.
+- `bash`, `git`, and an internet connection for the first start (or the
+  [offline bundle](#3-going-offline)).
+- Python 3.12 or newer with its `venv` module, or [`uv`](https://docs.astral.sh/uv/).
+  **If the machine has neither, `run.sh` fetches a private Python** into the
+  folder `.tools` (this needs `curl`, `wget` or any Python 3). It needs no
+  `sudo` and changes nothing outside the project folder.
 
 Nothing else. The built dashboard and the GeoIP databases are part of the
 project. Node.js is needed only to change the dashboard. Neo4j is optional.
@@ -70,7 +75,7 @@ bash run.sh --demo
 
 `run.sh` creates the Python environment on first use (with `uv` and the lock
 file when `uv` is installed, otherwise with `python3 -m venv` and
-`requirements.txt`), analyses the bundled capture, and starts one process that
+`requirements.txt`, or with a private Python, see above), analyses the bundled capture, and starts one process that
 serves both the API and the dashboard:
 
 | URL | What |
@@ -78,6 +83,9 @@ serves both the API and the dashboard:
 | http://127.0.0.1:8000 | Dashboard |
 | http://127.0.0.1:8000/docs | Interactive API reference |
 | http://127.0.0.1:8000/api/health | Status, and whether Neo4j is reachable |
+
+The first start takes about a minute on a normal connection, later ones a few
+seconds. To remove everything it installed, delete `.venv`, `.tools` and `.deps`.
 
 `bash run.sh` without `--demo` starts with whatever datasets are already
 stored. `HOST=0.0.0.0 PORT=9000 bash run.sh` changes the address. The service

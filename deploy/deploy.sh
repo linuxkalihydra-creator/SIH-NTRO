@@ -55,6 +55,7 @@ esac
 [ -x .venv/bin/python ] || { echo "Start the platform once with 'bash run.sh', which installs what it needs." >&2; exit 1; }
 
 if ! command -v cloudflared >/dev/null; then
+  [ "$(uname -m)" = x86_64 ] || { echo "Install cloudflared for $(uname -m) first: https://github.com/cloudflare/cloudflared/releases" >&2; exit 1; }
   say "Installing cloudflared $CLOUDFLARED"
   download=$(mktemp)
   curl -fsSL -o "$download" "https://github.com/cloudflare/cloudflared/releases/download/$CLOUDFLARED/cloudflared-linux-amd64"
@@ -68,7 +69,10 @@ sudo rm -rf "$APP"
 sudo install -d -m 755 "$APP" "$APP/.venv"
 git archive HEAD backend frontend/dist data/geoip data/synthetic/transactions.csv data/synthetic/seed_wallets.txt | sudo tar -x -C "$APP" --no-same-owner
 sudo test -s "$SETTINGS" || echo "ADMIN_KEY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(18))')" | sudo install -m 600 /dev/stdin "$SETTINGS"
-for unit in "${UNITS[@]}"; do sed "s|@VENV@|$PWD/.venv|" "deploy/$unit" | sudo install -m 644 /dev/stdin "/etc/systemd/system/$unit"; done
+python_home=$(.venv/bin/python -c 'import sys; print(sys.base_prefix)')
+# A private Python (run.sh, uv) lies below /home, which the service does not see; it is reached through a link next to it.
+case "$python_home" in /home/*|/root/*) python_home=$(dirname "$python_home") ;; esac
+for unit in "${UNITS[@]}"; do sed "s|@VENV@|$PWD/.venv|; s|@PYTHON@|$python_home|g" "deploy/$unit" | sudo install -m 644 /dev/stdin "/etc/systemd/system/$unit"; done
 sudo systemctl daemon-reload
 sudo systemctl enable --quiet "${UNITS[@]}"
 sudo systemctl restart "${UNITS[0]}"
