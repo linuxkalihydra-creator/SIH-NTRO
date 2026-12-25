@@ -11,6 +11,12 @@ Built for Smart India Hackathon problem statement 26146, *AI-Powered Monitoring
 & Analysis of Bitcoin Transaction Traffic* (National Technical Research
 Organisation).
 
+**Live demo (view-only):** https://clouds-dallas-stating-cross.trycloudflare.com/
+
+The demo shows the analysed example capture, a replay with its alerts, the leads, graphs and reports. Uploading and
+changing data are switched off there. The address is temporary ([`docs/deployment.md`](docs/deployment.md)); to run the
+platform yourself:
+
 ```bash
 git clone https://github.com/linuxkalihydra-creator/SIH-NTRO.git && cd SIH-NTRO
 bash run.sh --demo          # then open http://127.0.0.1:8000
@@ -118,6 +124,8 @@ cp .env.example .env && docker compose up -d --build     # platform + Neo4j on 1
 ```
 
 ### Optional: a public demo
+
+The current one is at https://clouds-dallas-stating-cross.trycloudflare.com/. To put up your own:
 
 ```bash
 bash deploy/deploy.sh       # Linux with systemd; prints a public link that is view-only, and one for you
